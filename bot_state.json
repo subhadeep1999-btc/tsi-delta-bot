@@ -59,19 +59,19 @@
    "2026-11-27": -3.7600000000000002
   }
  },
- "last_hb_date": "2026-11-28",
+ "last_hb_date": "2026-11-29",
  "warned": [],
  "env_tf": 45,
  "kb_sent": true,
  "tf": 45,
  "tg_offset": 768505402,
  "ema3": {
-  "seen_end": 1795921200,
+  "seen_end": 1795924800,
   "side": -1
  },
  "ema_watch": {
   "trade_ts": 1795886100.5058408,
-  "seen_end": 1795921200,
-  "side": 1
+  "seen_end": 1795924800,
+  "side": -1
  }
 }
