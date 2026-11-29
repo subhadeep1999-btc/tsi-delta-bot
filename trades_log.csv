@@ -26,3 +26,4 @@ time_ist,mode,event,side,entry,exit,contracts,pts,wallet_pnl,note
 2026-11-27 08:01,live,OPEN,LONG,61649.5,,4,,,BULLISH crossover
 2026-11-27 15:31,live,CLOSE closed outside the bot (manual?),LONG,61649.5,61592.5,4,-57.0,-0.228,
 2026-11-28 22:45,live,OPEN,LONG,59616.5,,4,,,BULLISH crossover
+2026-11-29 14:28,live,CLOSE stop-loss hit (price estimated at the stop level),LONG,59616.5,58816.5,4,-800.0,-3.2,
