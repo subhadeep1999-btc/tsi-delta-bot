@@ -34,3 +34,4 @@ time_ist,mode,event,side,entry,exit,contracts,pts,wallet_pnl,note
 2026-11-30 05:28,live,CLOSE stop-loss hit,SHORT,58965.5,59780.0,3,-814.5,-2.4435,
 2026-12-03 23:30,live,SKIP,BULLISH,,,,,,big candle
 2026-12-05 00:30,live,SKIP,BEARISH,,,,,,big candle
+2026-12-05 16:30,live,SKIP,BULLISH,,,,,,big candle
