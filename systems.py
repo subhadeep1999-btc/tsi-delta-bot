@@ -89,15 +89,13 @@ def cross_alerts(sst, tf):
         ev = cross_events(b, d)
         if not ev:
             continue
-        lines = ["%s The %s candle %s-%s IST opened %.1f and %s the daily EMA3 %s (%.1f). Close %.1f." % (
-            icon, "1h" if tf == 60 else "45m", H.ist(b["t"], "%H:%M"), H.ist(b["end"], "%H:%M"), b["o"], act, nm, v, b["c"])
-            for icon, act, nm, v in ev]
-        H.send("🔔 [%s] %s\n%s\nDaily EMA3: high %.1f | low %.1f | RSI(9) %.1f" % (
-            T.MODE.upper(), name_of(sst["system"]).split(" (")[0], "\n".join(lines), d[0], d[1],
-            next((mkt["r"][k] for k, x in enumerate(bars) if x["end"] == b["end"]), 0.0) or 0.0))
-        H.send_photo(H.render_chart(mkt, [(d[0], "EMA3 high", "#ff8a80"), (d[1], "EMA3 low", "#b388ff")],
-                                    "BTCUSD %s - candle crossed the daily EMA3 line" % ("1h" if tf == 60 else "45m"), mark_end=b["end"]),
-                     "Candle crossed the daily EMA3 line")
+        rr = next((mkt["r"][k] for k, x in enumerate(bars) if x["end"] == b["end"]), 0.0) or 0.0
+        txt = ["🔔 CROSS · %s · %s–%s" % (H.tfw(tf), H.ist(b["t"], "%H:%M"), H.ist(b["end"], "%H:%M")), H.LINE]
+        for icon, act, nm, v in ev:
+            txt.append("%s %s the daily EMA3 %s (%s)" % (icon, act.upper(), nm.upper(), H.num(v)))
+        txt.append("Open %s → close %s · RSI %.1f" % (H.num(b["o"]), H.num(b["c"]), rr))
+        H.card("\n".join(txt), H.render_chart(mkt, [(d[0], "EMA3 high", "#ff8a80"), (d[1], "EMA3 low", "#b388ff")],
+                                              "BTCUSD %s - candle crossed the daily EMA3 line" % H.tfw(tf), mark_end=b["end"]))
 
 
 def safe_cross_alerts(sst):
@@ -150,6 +148,9 @@ def route(sst, api, items):
         c = H.parse_command(text)
         if c == "codes":
             H.send(H.CODES)
+            continue
+        if c == "help":
+            H.send(H.HELP)
             continue
         if sst["system"] == 1 and c in HINT_CODES:
             H.send("ℹ️ '%s' works in system 2 only. System 1 (TSI) is ON now. Type system 2 first." % text.strip()[:30])
