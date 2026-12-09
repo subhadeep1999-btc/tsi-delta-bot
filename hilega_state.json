@@ -1,0 +1,18 @@
+{
+ "running": false,
+ "tf": 45,
+ "trade": null,
+ "manual": null,
+ "reentry": false,
+ "handled": [],
+ "halted": false,
+ "codes_date": "",
+ "totals": {
+  "closed": 0,
+  "wins": 0,
+  "pts": 0.0,
+  "wallet": 0.0,
+  "days": {}
+ },
+ "warned": []
+}
