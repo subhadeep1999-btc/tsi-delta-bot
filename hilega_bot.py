@@ -7,7 +7,7 @@ Rules
   - New colour: close the bot's running trade (profit or loss) and open the opposite one, at market.
   - Every bot trade: stop loss = low (buy) / high (sell) of the candle BEFORE the entry candle (the entry candle = the candle that
     closed in the new colour); target = TARGET_PTS (1000) points from the entry, as a reduce-only limit order on Delta.
-  - Size: LOT_BTC (0.004 BTC = 4 contracts) at HG_LEVERAGE (25x).
+  - Size: LOT_BTC (0.004 BTC = 4 contracts) at HG_LEVERAGE (50x).
   - Nothing trades until you type  start.  After  stop  no new trade is opened.
   - Commands are typed in Telegram (capital or small letters) or in the GitHub "Run workflow" box. See CODES below.
   - A position you open by hand on Delta is only watched: type  SL  and/or  TARGET  and the bot adds them.
@@ -36,7 +36,7 @@ ist = T.ist
 
 # ======================= SETTINGS =======================
 LOT_BTC = env("LOT_BTC", 0.004)                  # position size in BTC (0.004 BTC = 4 contracts of 0.001)
-LEVERAGE = int(float(env("HG_LEVERAGE", 25)))
+LEVERAGE = int(float(env("HG_LEVERAGE", 50)))
 TARGET_PTS = env("TARGET_PTS", 1000)             # target distance in points
 FALLBACK_SL_PTS = env("FALLBACK_SL_PTS", 600)    # used only if the candle-based stop would be on the wrong side of the entry
 WARN_SL_PTS = env("WARN_SL_PTS", 1500)           # only a warning in the message
@@ -449,8 +449,11 @@ def place_sl(api, pid, trade, tick, px, note=""):
     trade["sl"] = px
     d = abs(trade["entry"] - px)
     txt = "🛡 Stop loss %.1f (%.0f points from entry; %s)" % (px, d, note)
+    liq = trade["entry"] * 0.8 / LEVERAGE                       # rough distance at which a %dx position is close to liquidation
     if d > WARN_SL_PTS:
         txt += "\n⚠️ That stop is far (%.0f points)." % d
+    if d > liq:
+        txt += "\n⚠️ At %dx the position can be liquidated at roughly %.0f points against you, BEFORE this stop. Think about exiting early." % (LEVERAGE, liq)
     return txt
 
 
