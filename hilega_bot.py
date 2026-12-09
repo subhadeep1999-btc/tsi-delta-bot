@@ -1,0 +1,958 @@
+"""
+Hilega-Milega bot for Delta Exchange India BTCUSD perpetual (DEMO by default).
+
+Rules
+  - RSI(9) of the close on 45m or 1h candles (typed: 45m / 1h). RED (RSI above 50) = BUY, BLUE (RSI 50 or below) = SELL.
+  - The signal is taken when a candle CLOSES in the new colour. The run waits for that close and trades within seconds.
+  - New colour: close the bot's running trade (profit or loss) and open the opposite one, at market.
+  - Every bot trade: stop loss = low (buy) / high (sell) of the candle BEFORE the entry candle (the entry candle = the candle that
+    closed in the new colour); target = TARGET_PTS (1000) points from the entry, as a reduce-only limit order on Delta.
+  - Size: LOT_BTC (0.004 BTC = 4 contracts) at HG_LEVERAGE (25x).
+  - Nothing trades until you type  start.  After  stop  no new trade is opened.
+  - Commands are typed in Telegram (capital or small letters) or in the GitHub "Run workflow" box. See CODES below.
+  - A position you open by hand on Delta is only watched: type  SL  and/or  TARGET  and the bot adds them.
+  - Charts are sent to Telegram with every open, close and on  status.
+
+Runs ONCE per call (cron-job.org calls it every few minutes through GitHub Actions). A run that starts shortly before a
+candle close waits for it and trades within seconds.
+Secrets (environment): DELTA_API_KEY DELTA_API_SECRET DELTA_PROXY HG_TG_TOKEN HG_TG_CHAT_ID (falls back to TG_TOKEN / TG_CHAT_ID)
+"""
+import io
+import os
+import re
+import sys
+import csv
+import json
+import math
+import time
+from datetime import datetime
+
+import requests
+
+import tsi_bot as T
+
+env = T.env
+ist = T.ist
+
+# ======================= SETTINGS =======================
+LOT_BTC = env("LOT_BTC", 0.004)                  # position size in BTC (0.004 BTC = 4 contracts of 0.001)
+LEVERAGE = int(float(env("HG_LEVERAGE", 25)))
+TARGET_PTS = env("TARGET_PTS", 1000)             # target distance in points
+FALLBACK_SL_PTS = env("FALLBACK_SL_PTS", 600)    # used only if the candle-based stop would be on the wrong side of the entry
+WARN_SL_PTS = env("WARN_SL_PTS", 1500)           # only a warning in the message
+WAIT_MAX_SEC = env("HG_WAIT_MAX_SEC", 330)          # a run that starts at most this long before a candle close waits for it
+MAX_SIGNAL_AGE_SEC = env("MAX_SIGNAL_AGE_SEC", 600)
+MARGIN_BUFFER = 0.10
+RSI_LEN = 9
+LEVEL = 50.0
+HG_CMD = env("HG_CMD", "")                       # typed in the GitHub "Run workflow" box
+TG_TOKEN = env("HG_TG_TOKEN", "") or T.TG_TOKEN
+TG_CHAT_ID = env("HG_TG_CHAT_ID", "") or T.TG_CHAT_ID
+STATE_FILE = env("HG_STATE_FILE", "hilega_state.json")
+TRADE_LOG = env("HG_TRADE_LOG", "hilega_trades.csv")
+B15 = 900
+CHART_CANDLES = int(env("CHART_CANDLES", 120))   # candles drawn in every chart image (at least 100)
+# ========================================================
+
+CODES = (
+    "📋 CODES (capital or small letters, both work)\n"
+    "start - system ON (trades only from the NEXT colour change)\n"
+    "stop - system OFF (no new trades; an open trade stays with its SL and target)\n"
+    "45m / 1h - candle size for the signal\n"
+    "SL / STOPLOSS / STOP LOSS / set SL - stop loss at the low (buy) or high (sell) of the candle before the entry candle\n"
+    "TARGET / TRGT / set target - target %d points from the entry\n"
+    "continue - this trade will NOT exit at the target (only SL, colour change or exit)\n"
+    "re-entry - after the next target hit, enter again once, same direction, at the exit price\n"
+    "exit - close the open trade now (also ends continue / re-entry)\n"
+    "status - what is running now, with a chart\n"
+    "system 1 / system 2 - choose which system trades: 1 = TSI bot, 2 = Hilega bot (one at a time; close any open trade before switching)\n"
+    "codes - this list again" % TARGET_PTS
+)
+
+
+# ============================ Telegram ============================
+def send(text):
+    print(text, flush=True)
+    try:
+        r = requests.post("https://api.telegram.org/bot%s/sendMessage" % TG_TOKEN,
+                          data={"chat_id": TG_CHAT_ID, "text": text}, timeout=20)
+        if not r.json().get("ok"):
+            print("Telegram error:", r.text[:200], flush=True)
+    except Exception as e:
+        print("Telegram send failed:", e, flush=True)
+
+
+def send_photo(png, caption=""):
+    if not png:
+        return
+    try:
+        r = requests.post("https://api.telegram.org/bot%s/sendPhoto" % TG_TOKEN,
+                          data={"chat_id": TG_CHAT_ID, "caption": caption[:1000]}, files={"photo": ("chart.png", png, "image/png")}, timeout=40)
+        if not r.json().get("ok"):
+            print("Telegram photo error:", r.text[:200], flush=True)
+    except Exception as e:
+        print("Telegram photo failed:", e, flush=True)
+
+
+def read_telegram(st):
+    texts = []
+    try:
+        r = requests.get("https://api.telegram.org/bot%s/getUpdates" % TG_TOKEN,
+                         params={"offset": st.get("tg_offset", 0), "timeout": 0}, timeout=20).json()
+    except Exception as e:
+        print("Telegram read failed:", e, flush=True)
+        return texts
+    if not r.get("ok"):
+        print("Telegram read problem:", str(r)[:150], flush=True)
+        return texts
+    for u in r.get("result", []):
+        st["tg_offset"] = u["update_id"] + 1
+        m = u.get("message") or {}
+        if str((m.get("chat") or {}).get("id")) == str(TG_CHAT_ID) and m.get("text"):
+            texts.append(m["text"])
+    return texts
+
+
+# ============================ command words ============================
+def parse_command(text):
+    """Returns one of: start stop 45 60 sl target continue reentry exit status codes resume, or None."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"^/", "", t)
+    t = re.sub(r"[\s_\-\.]+", "", t)
+    t = re.sub(r"^(set|add|place|put)", "", t)
+    if t in ("start", "on", "begin"):
+        return "start"
+    if t in ("stop", "off", "pause"):
+        return "stop"
+    if t in ("45m", "45", "45min", "45minute", "45minutes"):
+        return 45
+    if t in ("1h", "1hr", "1hour", "60", "60m", "60min"):
+        return 60
+    if t in ("sl", "stoploss", "stoplos", "stop"):
+        return "sl"
+    if t in ("target", "trgt", "tgt", "tp", "targ", "trgtr", "takeprofit"):
+        return "target"
+    if t in ("continue", "cont"):
+        return "continue"
+    if t in ("reentry", "reenter"):
+        return "reentry"
+    if t in ("exit", "close", "squareoff"):
+        return "exit"
+    if t in ("status", "state"):
+        return "status"
+    if t in ("codes", "code", "help", "list", "commands"):
+        return "codes"
+    if t in ("resume",):
+        return "resume"
+    return None
+
+
+# ============================ market, RSI, signal ============================
+def wilder_rsi(closes, n):
+    out = [None] * len(closes)
+    if len(closes) <= n:
+        return out
+    up = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
+    dn = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
+    ag, al = sum(up[:n]) / n, sum(dn[:n]) / n
+    for i in range(n, len(closes)):
+        if i > n:
+            ag = (ag * (n - 1) + up[i - 1]) / n
+            al = (al * (n - 1) + dn[i - 1]) / n
+        out[i] = 100.0 if al == 0 else 100.0 - 100.0 / (1.0 + ag / al)
+    return out
+
+
+def wma_series(values, n):
+    """Weighted moving average (weights 1..n, newest heaviest) of a list that may start with None."""
+    out = [None] * len(values)
+    w = n * (n + 1) / 2.0
+    for i in range(len(values)):
+        win = values[i - n + 1:i + 1] if i >= n - 1 else None
+        if win and all(v is not None for v in win):
+            out[i] = sum(v * (k + 1) for k, v in enumerate(win)) / w
+    return out
+
+
+def ema_series(values, n):
+    out, e, k = [None] * len(values), None, 2.0 / (n + 1)
+    for i, v in enumerate(values):
+        if v is None:
+            continue
+        e = v if e is None else e + k * (v - e)
+        out[i] = e
+    return out
+
+
+def daily_lines(c15):
+    """EMA(3) of the DAILY highs and DAILY lows (daily candle = 05:30 IST to 05:30 IST). Returns (ends, H, L): the value known after each
+    closed day. On a 45m/1h chart the line of the LAST CLOSED day is used (a step line that moves at 05:30 IST), like btc_h3.py."""
+    D = T.aggregate(c15, 1440)
+    ends, vh, vl, eh, el = [], [], [], None, None
+    for d in D:
+        eh = d["h"] if eh is None else eh + 0.5 * (d["h"] - eh)
+        el = d["l"] if el is None else el + 0.5 * (d["l"] - el)
+        ends.append(d["end"]); vh.append(eh); vl.append(el)
+    return ends, vh, vl
+
+
+def daily_at(mkt, t):
+    """(H, L) of the last daily candle that was closed at time t, or None."""
+    from bisect import bisect_right
+    ends, vh, vl = mkt["daily"]
+    i = bisect_right(ends, t) - 1
+    return (vh[i], vl[i]) if i >= 4 else None
+
+
+def daily_text(mkt, price):
+    d = daily_at(mkt, time.time())
+    if not d:
+        return ""
+    pos = "above both" if price > d[0] else "below both" if price < d[1] else "inside the channel"
+    return "Daily EMA3: high %.1f | low %.1f | price %.1f is %s" % (d[0], d[1], price, pos)
+
+
+def load_market(tf):
+    c15 = T.fetch_15m(1500)
+    bars = T.aggregate(c15, tf)
+    if len(bars) < 60:
+        raise RuntimeError("too few candles")
+    r = wilder_rsi([b["c"] for b in bars], RSI_LEN)
+    return {"c15": c15, "bars": bars, "r": r, "tf": tf, "wma": wma_series(r, 21), "ema3": ema_series(r, 3), "daily": daily_lines(c15)}
+
+
+def colour(v):
+    return "RED" if v > LEVEL else "BLUE"
+
+
+def label(b):
+    return ist(b["t"], "%d %b %H:%M")
+
+
+# ============================ chart image ============================
+def render_chart(mkt, lines=None, title="", mark_end=None):
+    """PNG bytes: last candles + Hilega RSI panel (red/blue background). lines = [(price, text, colour)]. None if matplotlib is missing."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception as e:
+        print("no chart (matplotlib missing):", str(e)[:80], flush=True)
+        return None
+    try:
+        n = min(CHART_CANDLES, len(mkt["bars"]))
+        bars, rs = mkt["bars"][-n:], mkt["r"][-n:]
+        fig, (a1, a2) = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={"height_ratios": [3, 1.3]}, sharex=True)
+        fig.patch.set_facecolor("#10151c")
+        for a in (a1, a2):
+            a.set_facecolor("#10151c")
+            a.tick_params(colors="#9aa5b1")
+            for s in a.spines.values():
+                s.set_color("#2a3441")
+        lo, hi = min(b["l"] for b in bars), max(b["h"] for b in bars)
+        for k, b in enumerate(bars):
+            if mark_end and b["end"] == mark_end:
+                a1.axvspan(k - 0.5, k + 0.5, color="#ffd54f", alpha=0.18, lw=0)
+                a2.axvspan(k - 0.5, k + 0.5, color="#ffd54f", alpha=0.18, lw=0)
+            col = "#26a69a" if b["c"] >= b["o"] else "#ef5350"
+            a1.plot([k, k], [b["l"], b["h"]], color=col, lw=1)
+            a1.add_patch(Rectangle((k - 0.35, min(b["o"], b["c"])), 0.7, max(abs(b["c"] - b["o"]), (hi - lo) * 0.002), color=col))
+        for price, text, col in (lines or []):
+            a1.axhline(price, color=col, ls="--", lw=1)
+            a1.text(n - 0.4, price, " %s %.1f" % (text, price), color=col, va="bottom", ha="right", fontsize=9)
+            lo, hi = min(lo, price), max(hi, price)
+        dl = [daily_at(mkt, b["t"]) for b in bars] if mkt.get("daily") else []
+        if dl and any(dl):                                               # EMA(3) of the daily high and low, as step lines
+            xs = [k for k, d in enumerate(dl) if d]
+            hh, ll = [dl[k][0] for k in xs], [dl[k][1] for k in xs]
+            a1.step(xs, hh, where="mid", color="#ff8a80", lw=1.4, label="EMA3 daily HIGH %.1f" % hh[-1])
+            a1.step(xs, ll, where="mid", color="#b388ff", lw=1.4, label="EMA3 daily LOW %.1f" % ll[-1])
+            lo, hi = min(lo, min(ll)), max(hi, max(hh))
+            a1.legend(loc="upper left", fontsize=8, facecolor="#10151c", edgecolor="#2a3441", labelcolor="#e6edf3")
+        pad = (hi - lo) * 0.06
+        a1.set_ylim(lo - pad, hi + pad)
+        a1.set_xlim(-1, n)
+        a1.set_title(title, color="#e6edf3", fontsize=11)
+        a1.grid(color="#1c2530", lw=0.5)
+        # Hilega-Milega panel like TradingView: fill between the RSI and the 50 line (pink above, aqua below),
+        # white = RSI(9), red = WMA(21) of the RSI, green = EMA(3) of the RSI
+        xs2 = [k for k, v in enumerate(rs) if v is not None]
+        ys2 = [rs[k] for k in xs2]
+        a2.fill_between(xs2, LEVEL, ys2, where=[y >= LEVEL for y in ys2], interpolate=True, color="#e57373", alpha=0.55, lw=0)
+        a2.fill_between(xs2, LEVEL, ys2, where=[y < LEVEL for y in ys2], interpolate=True, color="#26c6da", alpha=0.55, lw=0)
+        ws, es = (mkt.get("wma") or [])[-n:], (mkt.get("ema3") or [])[-n:]
+        if ws:
+            a2.plot([k for k, v in enumerate(ws) if v is not None], [v for v in ws if v is not None], color="#ff5252", lw=1.2, label="WMA21")
+        if es:
+            a2.plot([k for k, v in enumerate(es) if v is not None], [v for v in es if v is not None], color="#66bb6a", lw=1.2, label="EMA3")
+        a2.plot(xs2, ys2, color="#ffffff", lw=1.4, label="RSI%d" % RSI_LEN)
+        a2.axhline(LEVEL, color="#9aa5b1", lw=0.8)
+        allv = ys2 + [v for v in ws if v is not None] + [v for v in es if v is not None] + [LEVEL]
+        a2.set_ylim(max(0, min(allv) - 4), min(100, max(allv) + 4))
+        a2.legend(loc="upper left", fontsize=8, ncol=3, facecolor="#10151c", edgecolor="#2a3441", labelcolor="#e6edf3")
+        a2.set_ylabel("Hilega-Milega", color="#9aa5b1")
+        ticks = list(range(0, n, 10))
+        a2.set_xticks(ticks)
+        a2.set_xticklabels([ist(bars[k]["t"], "%d %H:%M") for k in ticks], rotation=0, fontsize=8)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=100, bbox_inches="tight", facecolor=fig.get_facecolor())
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception as e:
+        print("chart problem:", str(e)[:150], flush=True)
+        return None
+
+
+def trade_lines(trade):
+    out = []
+    if trade:
+        out.append((trade["entry"], "entry", "#e6edf3"))
+        if trade.get("sl"):
+            out.append((trade["sl"], "SL", "#ff7043"))
+        if trade.get("tp"):
+            out.append((trade["tp"], "target", "#66bb6a"))
+    return out
+
+
+# ============================ state & logs ============================
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("running", False)
+    st.setdefault("tf", 45)
+    st.setdefault("trade", None)
+    st.setdefault("manual", None)
+    st.setdefault("reentry", False)
+    st.setdefault("handled", [])
+    st.setdefault("halted", False)
+    st.setdefault("codes_date", "")
+    st.setdefault("totals", {"closed": 0, "wins": 0, "pts": 0.0, "wallet": 0.0, "days": {}})
+    st.setdefault("warned", [])
+    return st
+
+
+def save_state(st):
+    st["handled"] = st["handled"][-60:]
+    st["warned"] = st["warned"][-30:]
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f, indent=1)
+
+
+def log_row(row):
+    new = not os.path.exists(TRADE_LOG)
+    with open(TRADE_LOG, "a", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["time_ist", "mode", "event", "side", "entry", "exit", "contracts", "pts", "wallet_pnl", "note"])
+        w.writerow(row)
+
+
+def money(w):
+    if T.WALLET_ASSET.upper() == "USD" and T.INR_PER_USD > 0:
+        return "%+.4f USD (about Rs %+.0f)" % (w, w * T.INR_PER_USD)
+    if T.WALLET_ASSET.upper() == "INR":
+        return "Rs %+.0f" % w
+    return "%+.4f %s" % (w, T.WALLET_ASSET)
+
+
+def side_word(s):
+    return "BUY (long)" if s == 1 else "SELL (short)"
+
+
+def book_close(st, trade, exit_px, why, now):
+    pts = trade["side"] * (exit_px - trade["entry"])
+    wallet = pts * trade["cv"] * trade["n"] * T.fx()
+    t = st["totals"]
+    t["closed"] += 1
+    t["wins"] += 1 if pts > 0 else 0
+    t["pts"] += pts
+    t["wallet"] += wallet
+    day = ist(now, "%Y-%m-%d")
+    t["days"][day] = t["days"].get(day, 0.0) + wallet
+    st["trade"] = None
+    log_row([ist(now, "%Y-%m-%d %H:%M"), T.MODE, "CLOSE " + why, "BUY" if trade["side"] == 1 else "SELL", trade["entry"], exit_px,
+             trade["n"], round(pts, 1), round(wallet, 6), ""])
+    return pts, wallet
+
+
+def totals_text(st):
+    t = st["totals"]
+    today = ist(time.time(), "%Y-%m-%d")
+    wr = "%.0f%%" % (100.0 * t["wins"] / t["closed"]) if t["closed"] else "n/a"
+    return "Total: %d closed, win rate %s, %+.0f points | today %s" % (t["closed"], wr, t["pts"], money(t["days"].get(today, 0.0)))
+
+
+def close_text(trade, exit_px, why, pts, wallet, now):
+    return ("%s CLOSED %s (%s)\nEntry %.1f (%s) -> Exit %.1f (%s)\nResult %+.0f points x %d contract(s) = %s (before fees)" % (
+        "✅" if pts > 0 else "❌", side_word(trade["side"]), why, trade["entry"], trade.get("opened_label", ""), exit_px,
+        ist(now, "%d %b %H:%M IST"), pts, trade["n"], money(wallet)))
+
+
+# ============================ Delta calls ============================
+class HDelta(T.Delta):
+    def target_order(self, side, size, price):
+        """Reduce-only limit order = the take-profit."""
+        payload = {"product_symbol": T.SYMBOL, "size": int(size), "side": side, "order_type": "limit_order",
+                   "limit_price": "%.1f" % price, "reduce_only": True, "time_in_force": "gtc",
+                   "client_order_id": "g%d" % int(time.time() * 1000)}
+        return self.request("POST", "/v2/orders", payload=payload)
+
+
+def build_api():
+    if T.MODE not in ("demo", "live"):
+        raise SystemExit('MODE must be "demo" or "live" (got %r).' % T.MODE)
+    if T.MODE == "live" and T.LIVE_CONFIRM != T.LIVE_PHRASE:
+        raise SystemExit("Live mode uses REAL MONEY. Set LIVE_CONFIRM to exactly: %s" % T.LIVE_PHRASE)
+    if "PASTE_" in T.API_KEY or "PASTE_" in T.API_SECRET:
+        raise SystemExit("Set DELTA_API_KEY and DELTA_API_SECRET.")
+    return HDelta(T.LIVE_BASE if T.MODE == "live" else T.DEMO_BASE, T.API_KEY, T.API_SECRET, T.PROXY_URL)
+
+
+def contracts_for(cv):
+    n = int(round(LOT_BTC / cv))
+    return max(n, 1)
+
+
+def cancel_orders(api, pid, trade):
+    for name in ("sl_id", "tp_id"):
+        oid = (trade or {}).get(name)
+        if oid:
+            try:
+                api.cancel(oid, pid)
+            except Exception as e:
+                print("cancel %s failed: %s" % (name, str(e)[:120]), flush=True)
+            trade[name] = None
+
+
+def stop_level(side, entry, prev_bar, own_bar=None):
+    """Stop = low (buy) / high (sell) of the candle before the entry candle. Returns (price, note)."""
+    cand = []
+    if prev_bar:
+        cand.append((prev_bar["l"] if side == 1 else prev_bar["h"], "candle %s" % label(prev_bar)))
+    if own_bar:
+        cand.append((own_bar["l"] if side == 1 else own_bar["h"], "entry candle %s (previous candle was on the wrong side)" % label(own_bar)))
+    for px, note in cand:
+        if (side == 1 and px < entry) or (side == -1 and px > entry):
+            return px, note
+    return entry - side * FALLBACK_SL_PTS, "fixed %d points (candle levels were on the wrong side)" % FALLBACK_SL_PTS
+
+
+def place_sl(api, pid, trade, tick, px, note=""):
+    close_side = "sell" if trade["side"] == 1 else "buy"
+    px = T.round_tick(px, tick)
+    r = api.stop_order(close_side, trade["n"], px)
+    trade["sl_id"] = (r.get("result", {}) or {}).get("id")
+    trade["sl"] = px
+    d = abs(trade["entry"] - px)
+    txt = "🛡 Stop loss %.1f (%.0f points from entry; %s)" % (px, d, note)
+    if d > WARN_SL_PTS:
+        txt += "\n⚠️ That stop is far (%.0f points)." % d
+    return txt
+
+
+def place_target(api, pid, trade, tick):
+    close_side = "sell" if trade["side"] == 1 else "buy"
+    px = T.round_tick(trade["entry"] + trade["side"] * TARGET_PTS, tick)
+    r = api.target_order(close_side, trade["n"], px)
+    trade["tp_id"] = (r.get("result", {}) or {}).get("id")
+    trade["tp"] = px
+    trade["cont"] = False
+    return "🎯 Target %.1f (%d points from entry)" % (px, TARGET_PTS)
+
+
+def open_trade(api, pid, cv, tick, side, price, now, prev_bar, own_bar, why, sl_override=None):
+    lines = []
+    n = contracts_for(cv)
+    free, total = api.available(T.WALLET_ASSET)
+    unit = price * cv * T.fx()
+    need = n * unit / LEVERAGE
+    if free < need * (1 + MARGIN_BUFFER):
+        return None, ["⚠️ NOT OPENED: free balance %.4f %s is below the margin needed (about %.4f). No order placed." % (free, T.WALLET_ASSET, need)]
+    api.set_leverage(pid, LEVERAGE)
+    got = api.get_leverage(pid)
+    if abs(got - LEVERAGE) > 1e-9:
+        raise T.ApiError("Leverage is %gx, expected %dx. No order placed." % (got, LEVERAGE))
+    resp = api.order("buy" if side == 1 else "sell", n)
+    size = T.wait_position(api, pid, lambda s: s != 0)
+    if size == 0:
+        raise T.Halt("Order sent but no position appeared. Check the Delta account, then type resume.")
+    if abs(size) > n or (size > 0) != (side == 1):
+        raise T.Halt("Unexpected position %g after ordering %d. Check the account, then type resume." % (size, n))
+    _, raw = api.position(pid)
+    entry = float(raw.get("entry_price") or T.fill_price(resp, price))
+    trade = {"side": side, "entry": entry, "n": int(abs(size)), "cv": cv, "opened_ts": now, "src": "bot",
+             "opened_label": ist(now, "%d %b %H:%M IST"), "sl": None, "sl_id": None, "tp": None, "tp_id": None, "cont": False}
+    lines.append("📌 OPENED %s %d contract(s) = %.3f BTC at %.1f | %dx | margin about %.4f %s" % (
+        side_word(side), trade["n"], trade["n"] * cv, entry, LEVERAGE, trade["n"] * unit / LEVERAGE, T.WALLET_ASSET))
+    try:
+        if sl_override is not None and ((side == 1 and sl_override < entry) or (side == -1 and sl_override > entry)):
+            px, note = sl_override, "same level as the previous trade"
+        else:
+            px, note = stop_level(side, entry, prev_bar, own_bar)
+        lines.append(place_sl(api, pid, trade, tick, px, note))
+    except Exception as e:
+        lines.append("⚠️ Stop loss NOT placed (%s). Type SL to try again." % str(e)[:150])
+    try:
+        lines.append(place_target(api, pid, trade, tick))
+    except Exception as e:
+        lines.append("⚠️ Target NOT placed (%s). Type TARGET to try again." % str(e)[:150])
+    log_row([ist(now, "%Y-%m-%d %H:%M"), T.MODE, "OPEN", "BUY" if side == 1 else "SELL", entry, "", trade["n"], "", "", why])
+    return trade, lines
+
+
+def close_market(api, pid, size, hint):
+    return T.close_position(api, pid, size, hint)
+
+
+# ============================ reconcile with Delta ============================
+def order_done(api, oid):
+    if not oid:
+        return None
+    try:
+        info = api.order_info(oid)
+    except Exception:
+        return None
+    if str(info.get("state", "")).lower() in ("closed", "filled") and info.get("average_fill_price"):
+        return float(info["average_fill_price"])
+    return None
+
+
+def reconcile(api, pid, cv, tick, st, mkt, now):
+    """The real position on Delta wins. Books closed trades, notices trades you placed by hand. Returns the signed size."""
+    size, raw = api.position(pid)
+    trade = st["trade"]
+    if trade and size == 0:
+        exit_px, why = order_done(api, trade.get("tp_id")), "TARGET hit"
+        if exit_px is None:
+            exit_px, why = order_done(api, trade.get("sl_id")), "STOP LOSS hit"
+        if exit_px is None:
+            since = [c for c in mkt["c15"] if c[0] >= trade["opened_ts"] - trade["opened_ts"] % B15]
+            hit_sl = trade.get("sl") and bool(since) and ((trade["side"] == 1 and min(c[3] for c in since) <= trade["sl"]) or
+                                                          (trade["side"] == -1 and max(c[2] for c in since) >= trade["sl"]))
+            hit_tp = trade.get("tp") and bool(since) and ((trade["side"] == 1 and max(c[2] for c in since) >= trade["tp"]) or
+                                                          (trade["side"] == -1 and min(c[3] for c in since) <= trade["tp"]))
+            if hit_sl and not hit_tp:
+                exit_px, why = trade["sl"], "STOP LOSS hit (price estimated at the stop level)"
+            elif hit_tp and not hit_sl:
+                exit_px, why = trade["tp"], "TARGET hit (price estimated at the target level)"
+            else:
+                exit_px, why = mkt["c15"][-1][4], "closed outside the bot (price estimated)"
+        cancel_orders(api, pid, trade)
+        pts, wallet = book_close(st, trade, exit_px, why, now)
+        send(close_text(trade, exit_px, why, pts, wallet, now) + "\n" + totals_text(st))
+        send_photo(render_chart(mkt, [(trade["entry"], "entry", "#e6edf3"), (exit_px, "exit", "#ffd54f")], "%s closed - %s" % (side_word(trade["side"]), why)),
+                   "Closed %s: %+.0f points" % (side_word(trade["side"]), pts))
+        if why.startswith("TARGET") and st.get("reentry") and st["running"] and not st["halted"]:
+            st["reentry"] = False
+            try:
+                last_px = api.last_price()
+                new, lines = open_trade(api, pid, cv, tick, trade["side"], last_px, now, None, None, "re-entry after target",
+                                        sl_override=trade.get("sl"))
+                if new:
+                    st["trade"] = new
+                send("🔁 RE-ENTRY (you typed re-entry): same direction again at market. Target exit was %.1f, new entry %.1f.\n%s" %
+                     (exit_px, new["entry"] if new else 0.0, "\n".join(lines)))
+                if new:
+                    send_photo(render_chart(mkt, trade_lines(new), "Re-entry %s" % side_word(new["side"])), "Re-entry")
+            except T.Halt:
+                raise
+            except Exception as e:
+                send("❌ Re-entry failed: %s" % str(e)[:200])
+        return 0
+    if trade and ((size > 0) != (trade["side"] == 1) or int(abs(size)) != int(trade["n"])) and size != 0:
+        for _ in range(2):                                    # read twice more so one bad answer cannot fool the bot
+            time.sleep(2)
+            s2, raw = api.position(pid)
+            if s2 != size:
+                raise T.Halt("Delta's position keeps changing (%g, then %g). Check the account, then type resume." % (size, s2))
+        cancel_orders(api, pid, trade)
+        st["trade"] = None
+        send("ℹ️ [%s] You changed the bot's trade by hand (Delta now shows %g contract(s)). The bot's stop/target orders were cancelled; "
+             "it is now a manual trade. Type SL and/or TARGET to protect it." % (T.MODE.upper(), size))
+        trade = None
+    if not trade and size != 0:
+        m = st.get("manual")
+        if not m or m.get("size") != size:
+            if m is None:
+                for _ in range(2):
+                    time.sleep(2)
+                    s2, raw = api.position(pid)
+                    if s2 != size:
+                        raise T.Halt("Delta's position keeps changing (%g, then %g). Check the account, then type resume." % (size, s2))
+            entry = float(raw.get("entry_price") or mkt["c15"][-1][4])
+            st["manual"] = {"size": size, "side": 1 if size > 0 else -1, "entry": entry, "noticed_ts": now,
+                            "noticed_label": ist(now, "%d %b %H:%M IST")}
+            send("👀 [%s] I see a trade you placed by hand: %s %g contract(s) at %.1f.\nI only watch it. Type SL to add the stop loss "
+                 "(low/high of the candle before the entry candle) and TARGET to add a %d-point target. Type exit to close it." %
+                 (T.MODE.upper(), side_word(1 if size > 0 else -1), abs(size), entry, TARGET_PTS))
+    if size == 0 and st.get("manual"):
+        m = st["manual"]
+        st["manual"] = None
+        send("ℹ️ Your manual trade (%s from %.1f) is closed now. Delta is flat." % (side_word(m["side"]), m["entry"]))
+    return size
+
+
+# ============================ commands ============================
+def current_trade_view(st):
+    """The open trade the commands work on: the bot's trade, or a manual one turned into a trade record when needed."""
+    if st["trade"]:
+        return st["trade"], False
+    m = st.get("manual")
+    if m:
+        return {"side": m["side"], "entry": m["entry"], "n": int(abs(m["size"])), "cv": 0.001, "opened_ts": m["noticed_ts"], "src": "manual",
+                "opened_label": m["noticed_label"] + " (by hand)", "sl": None, "sl_id": None, "tp": None, "tp_id": None, "cont": False}, True
+    return None, False
+
+
+def status_text(st, api, pid, size):
+    trade, manual = current_trade_view(st)
+    if trade:
+        pos = "%s %d contract(s) from %.1f%s | SL %s | target %s%s" % (
+            side_word(trade["side"]), trade["n"], trade["entry"], " (your trade)" if manual else "",
+            "%.1f" % trade["sl"] if trade.get("sl") else "none", "%.1f" % trade["tp"] if trade.get("tp") else "none",
+            " | CONTINUE on" if trade.get("cont") else "")
+    else:
+        pos = "flat"
+    return ("[%s] %s | signal on %s candles | %s\nre-entry %s%s\n%s" % (
+        T.MODE.upper(), "RUNNING" if st["running"] else "STOPPED", "1h" if st["tf"] == 60 else "45m", pos,
+        "armed" if st.get("reentry") else "off", " | HALTED (type resume)" if st["halted"] else "", totals_text(st)))
+
+
+def apply_command(cmd, src, api, pid, cv, tick, st, mkt, now):
+    where = "" if src == "telegram" else " (typed in GitHub)"
+    if cmd == "codes":
+        send(CODES)
+        return
+    if cmd == "status":
+        size, _ = api.position(pid)
+        i = len(mkt["bars"]) - 1
+        send(status_text(st, api, pid, size) + "\nLast closed %s candle %s: RSI %.1f = %s" % (
+            "1h" if st["tf"] == 60 else "45m", label(mkt["bars"][i]), mkt["r"][i], colour(mkt["r"][i])) + "\n" + daily_text(mkt, mkt["bars"][i]["c"]))
+        tr, _ = current_trade_view(st)
+        send_photo(render_chart(mkt, trade_lines(tr), "BTCUSD %s - %s" % ("1h" if st["tf"] == 60 else "45m", "RUNNING" if st["running"] else "STOPPED")), "Status")
+        return
+    if cmd == "resume":
+        st["halted"] = False
+        send("▶️ Safety halt cleared%s. Check your Delta position first." % where)
+        return
+    if cmd == "start":
+        i = len(mkt["bars"]) - 1
+        if mkt["r"][i] is not None and mkt["r"][i - 1] is not None and (mkt["r"][i] > LEVEL) != (mkt["r"][i - 1] > LEVEL):
+            st["handled"].append("%d|%d" % (mkt["bars"][i]["end"], st["tf"]))       # a change that already happened is not traded
+        already = st["running"]
+        st["running"] = True
+        today = ist(now, "%Y-%m-%d")
+        send("%s [%s] System %s%s. Signal candles: %s. The last closed candle (%s) is %s. Trading starts from the NEXT colour change.\n%s" % (
+            "🟢", T.MODE.upper(), "already RUNNING" if already else "STARTED", where, "1h" if st["tf"] == 60 else "45m", label(mkt["bars"][i]),
+            colour(mkt["r"][i]), status_text(st, api, pid, 0)))
+        if st.get("codes_date") != today:
+            st["codes_date"] = today
+            send(CODES)
+        return
+    if cmd == "stop":
+        st["running"] = False
+        tr, manual = current_trade_view(st)
+        send("🔴 [%s] System STOPPED%s. No new trades from now on.%s" % (
+            T.MODE.upper(), where,
+            ("\n⚠️ A trade is still open (%s from %.1f). Its stop loss and target stay on Delta. The bot will not act on colour changes. Type exit to close it." %
+             (side_word(tr["side"]), tr["entry"])) if tr else ""))
+        return
+    if cmd in (45, 60):
+        old = st["tf"]
+        st["tf"] = cmd
+        send("🔀 [%s] Signal candles: %s%s%s." % (T.MODE.upper(), "1h" if cmd == 60 else "45m", where, " (was %s)" % ("1h" if old == 60 else "45m") if old != cmd else " (no change)"))
+        return
+    if cmd == "reentry":
+        st["reentry"] = True
+        send("🔁 Re-entry armed%s: after the next TARGET hit I enter once more, same direction, at market right after (about the exit price). It is used once." % where)
+        return
+    tr, manual = current_trade_view(st)
+    if cmd in ("sl", "target", "continue", "exit") and not tr:
+        send("ℹ️ There is no open trade, so '%s' did nothing%s." % (cmd, where))
+        return
+    if cmd == "sl":
+        if manual:
+            prev = mkt["bars"][-1]                                         # the candle you entered in is still forming: the one before it is the last closed candle
+            px, note = stop_level(tr["side"], tr["entry"], prev, None)
+        else:
+            idx = None
+            for k, b in enumerate(mkt["bars"]):
+                if b["end"] <= tr["opened_ts"] + 1:
+                    idx = k
+            prev = mkt["bars"][idx - 1] if idx and idx >= 1 else None
+            px, note = stop_level(tr["side"], tr["entry"], prev, mkt["bars"][idx] if idx is not None else None)
+        if tr.get("sl_id"):
+            try:
+                api.cancel(tr["sl_id"], pid)
+            except Exception:
+                pass
+        line = place_sl(api, pid, tr, tick, px, note)
+        if manual:
+            st["manual"]["sl"] = tr["sl"]
+            st["manual"]["sl_id"] = tr["sl_id"]
+        send("✅ SL%s\n%s" % (where, line))
+        return
+    if cmd == "target":
+        if tr.get("tp_id"):
+            try:
+                api.cancel(tr["tp_id"], pid)
+            except Exception:
+                pass
+        line = place_target(api, pid, tr, tick)
+        if manual:
+            st["manual"]["tp"] = tr["tp"]
+            st["manual"]["tp_id"] = tr["tp_id"]
+        send("✅ TARGET%s\n%s" % (where, line))
+        return
+    if cmd == "continue":
+        if manual:
+            send("ℹ️ This is your own trade: it has no target unless you typed TARGET. Nothing to continue.")
+            return
+        if tr.get("tp_id"):
+            try:
+                api.cancel(tr["tp_id"], pid)
+            except Exception as e:
+                send("⚠️ Could not cancel the target order (%s). It may already be filled." % str(e)[:120])
+        tr["tp_id"], tr["tp"], tr["cont"] = None, None, True
+        send("➡️ CONTINUE%s: this trade will not exit at the target. It ends at the stop loss, the next colour change, or when you type exit." % where)
+        return
+    if cmd == "exit":
+        size, _ = api.position(pid)
+        if size == 0:
+            send("ℹ️ Delta is already flat.")
+            return
+        if tr.get("sl_id") or tr.get("tp_id"):
+            cancel_orders(api, pid, tr)
+        else:
+            for oid in (st.get("manual") or {}).get("sl_id"), (st.get("manual") or {}).get("tp_id"):
+                if oid:
+                    try:
+                        api.cancel(oid, pid)
+                    except Exception:
+                        pass
+        px = close_market(api, pid, size, api.last_price())
+        st["reentry"] = False
+        if manual:
+            m = st["manual"]
+            st["manual"] = None
+            pts = m["side"] * (px - m["entry"])
+            send("🏁 Your manual trade was closed at %.1f (%+.0f points)%s." % (px, pts, where))
+        else:
+            pts, wallet = book_close(st, tr, px, "exit typed" + where, now)
+            send(close_text(tr, px, "exit typed" + where, pts, wallet, now) + "\n" + totals_text(st))
+            send_photo(render_chart(mkt, [(tr["entry"], "entry", "#e6edf3"), (px, "exit", "#ffd54f")], "Closed by exit"), "Exit")
+        return
+
+
+# ============================ the signal ============================
+def next_close(now, tf):
+    step = tf * 60
+    return (int(now) // step + 1) * step
+
+
+def wait_for_close(tf):
+    now = time.time()
+    nxt = next_close(now, tf)
+    if nxt - now > WAIT_MAX_SEC:
+        return False
+    print("waiting %.0f s for the %dm candle to close (%s IST)" % (nxt - now, tf, ist(nxt, "%H:%M")), flush=True)
+    while time.time() < nxt:
+        time.sleep(min(0.5, max(0.0, nxt - time.time())))
+    end = time.time() + 25
+    while time.time() < end:
+        if T.candle_published(nxt - 900):
+            break
+        time.sleep(0.4)
+    time.sleep(0.3)
+    print("candle closed and published %.1f s after the close" % (time.time() - nxt), flush=True)
+    return True
+
+
+def handle_signal(api, pid, cv, tick, st, mkt, size, now):
+    bars, r = mkt["bars"], mkt["r"]
+    i = len(bars) - 1
+    if i < 2 or r[i] is None or r[i - 1] is None:
+        return
+    red, prev_red = r[i] > LEVEL, r[i - 1] > LEVEL
+    if red == prev_red:
+        return
+    key = "%d|%d" % (bars[i]["end"], st["tf"])
+    if key in st["handled"]:
+        return
+    st["handled"].append(key)
+    side = 1 if red else -1
+    head = "%s [%s] %s: %s candle %s-%s IST closed %s (RSI %.1f, was %.1f), price %.1f" % (
+        "🟢" if red else "🔴", T.MODE.upper(), "BUY signal" if red else "SELL signal", "1h" if st["tf"] == 60 else "45m",
+        ist(bars[i]["t"], "%H:%M"), ist(bars[i]["end"], "%H:%M"), colour(r[i]), r[i], r[i - 1], bars[i]["c"])
+    age = now - bars[i]["end"]
+    if age > MAX_SIGNAL_AGE_SEC:
+        send("%s\n⚪ Too late (%.0f min after the candle closed). No order placed." % (head, age / 60.0))
+        return
+    if st["halted"]:
+        send("%s\n⚪ Safety halt is on. No order placed. Type resume after checking Delta." % head)
+        return
+    if st.get("manual"):
+        send("%s\n⚪ You have a manual trade open, so I did not touch it and opened nothing. Type exit to close it." % head)
+        return
+    trade = st["trade"]
+    lines = []
+    if trade and trade["side"] == side:
+        send("%s\nAlready %s. No change." % (head, side_word(side)))
+        return
+    if trade:                                                     # colour changed against the bot's trade: cancel its orders first, then close at market
+        cancel_orders(api, pid, trade)
+        if size != 0:
+            exit_px = close_market(api, pid, size, bars[i]["c"])
+            pts, wallet = book_close(st, trade, exit_px, "colour change", now)
+            lines.append(close_text(trade, exit_px, "colour change", pts, wallet, now))
+        else:
+            st["trade"] = None
+        save_state(st)
+    prev_bar = bars[i - 1]
+    new, more = open_trade(api, pid, cv, tick, side, bars[i]["c"], now, prev_bar, bars[i], "%s colour" % colour(r[i]))
+    lines += more
+    if new:
+        st["trade"] = new
+    save_state(st)
+    send(head + "\n" + "\n".join(lines) + "\n" + daily_text(mkt, bars[i]["c"]) + "\n" + totals_text(st))
+    if new:
+        send_photo(render_chart(mkt, trade_lines(new), "%s - entry %.1f" % (side_word(side), new["entry"])), "Entry %s" % side_word(side))
+
+
+# ============================ one run ============================
+def gather_commands(st):
+    items = []
+    for text in read_telegram(st):
+        for part in re.split(r"[\n;,]+", text):
+            c = parse_command(part)
+            if c is not None:
+                items.append((c, "telegram"))
+            elif part.strip():
+                items.append(("unknown:" + part.strip()[:30], "telegram"))
+    for part in re.split(r"[\n;,]+", HG_CMD or ""):
+        c = parse_command(part)
+        if c is not None:
+            items.append((c, "github"))
+        elif part.strip():
+            items.append(("unknown:" + part.strip()[:30], "github"))
+    return items
+
+
+def run_once(api, st):
+    now = time.time()
+    pid, cv, tick = api.product()
+    try:
+        cmds = gather_commands(st)
+        save_state(st)                                             # the Telegram offset is saved right away
+        mkt = load_market(st["tf"])
+        size = reconcile(api, pid, cv, tick, st, mkt, now)
+        save_state(st)
+        for c, src in cmds:
+            if isinstance(c, str) and c.startswith("unknown:"):
+                send("❓ I did not understand '%s'. Type codes to see the list." % c[8:])
+                continue
+            try:
+                old_tf = st["tf"]
+                apply_command(c, src, api, pid, cv, tick, st, mkt, now)
+                if st["tf"] != old_tf:
+                    mkt = load_market(st["tf"])
+                    i = len(mkt["bars"]) - 1
+                    if st["running"] and mkt["r"][i] is not None and mkt["r"][i - 1] is not None and (mkt["r"][i] > LEVEL) != (mkt["r"][i - 1] > LEVEL):
+                        st["handled"].append("%d|%d" % (mkt["bars"][i]["end"], st["tf"]))
+            except T.Halt:
+                raise
+            except Exception as e:
+                send("❌ Command '%s' failed: %s" % (c, str(e)[:250]))
+            save_state(st)
+        size, _ = api.position(pid)
+        if not st["running"]:
+            return
+        if wait_for_close(st["tf"]):
+            now = time.time()
+            mkt = load_market(st["tf"])
+            size = reconcile(api, pid, cv, tick, st, mkt, now)
+        handle_signal(api, pid, cv, tick, st, mkt, size, now)
+    except T.Halt as h:
+        st["halted"] = True
+        send("🛑 [%s] HALTED: %s\nNo more orders until you type resume." % (T.MODE.upper(), h))
+    except Exception as e:
+        key = "err|" + str(e)[:60]
+        if key not in st["warned"]:
+            st["warned"].append(key)
+            send("❌ [%s] problem: %s\nIP Delta sees: %s (must be whitelisted). The bot retries on the next run." % (T.MODE.upper(), str(e)[:300], T.outgoing_ip(api)))
+        else:
+            print("repeat problem:", str(e)[:150], flush=True)
+    finally:
+        save_state(st)
+
+
+# ============================ test commands ============================
+def cmd_check(api):
+    print("MODE:", T.MODE, "| address:", api.base)
+    print("IP Delta will see:", T.outgoing_ip(api), "| via proxy" if api.proxies else "| direct")
+    pid, cv, tick = api.product()
+    print("Product %s: id %s, contract %s BTC, tick %s | %d contract(s) = %.3f BTC" % (T.SYMBOL, pid, cv, tick, contracts_for(cv), contracts_for(cv) * cv))
+    free, total = api.available(T.WALLET_ASSET)
+    print("Wallet %s: free %s / total %s" % (T.WALLET_ASSET, free, total))
+    size, raw = api.position(pid)
+    print("Position:", size, "| entry:", raw.get("entry_price"))
+    mkt = load_market(45)
+    i = len(mkt["bars"]) - 1
+    print("Last closed 45m candle %s: RSI %.2f = %s" % (label(mkt["bars"][i]), mkt["r"][i], colour(mkt["r"][i])))
+    mkt = load_market(60)
+    i = len(mkt["bars"]) - 1
+    print("Last closed 1h candle %s: RSI %.2f = %s" % (label(mkt["bars"][i]), mkt["r"][i], colour(mkt["r"][i])))
+    print("Check finished: no orders were sent.")
+
+
+def cmd_test_order(api):
+    pid, cv, tick = api.product()
+    size, _ = api.position(pid)
+    if size != 0:
+        raise SystemExit("The account already has a position (%g). Close it first." % size)
+    if T.MODE == "live":
+        send("⚠️ [LIVE] TEST ORDER: buying 1 contract, placing and cancelling a stop and a target, then selling. Cost: fees and a tiny spread.")
+    api.set_leverage(pid, LEVERAGE)
+    api.order("buy", 1)
+    s = T.wait_position(api, pid, lambda x: x != 0)
+    print("position after buy:", s)
+    if s == 0:
+        raise SystemExit("No position after buy.")
+    _, raw = api.position(pid)
+    entry = float(raw.get("entry_price") or api.last_price())
+    ids = []
+    for name, fn, px in (("stop", lambda p: api.stop_order("sell", 1, p), T.round_tick(entry - 600, tick)),
+                         ("target", lambda p: api.target_order("sell", 1, p), T.round_tick(entry + TARGET_PTS, tick))):
+        try:
+            res = fn(px)
+            oid = (res.get("result", {}) or {}).get("id")
+            ids.append(oid)
+            print("%s order placed at %.1f, id %s" % (name, px, oid))
+        except Exception as e:
+            print("%s ORDER PROBLEM (tell Claude this exact text): %s" % (name.upper(), e))
+    for oid in ids:
+        try:
+            api.cancel(oid, pid)
+            print("cancelled", oid)
+        except Exception as e:
+            print("cancel problem:", e)
+    api.order("sell", abs(s), reduce_only=True)
+    print("position after close:", T.wait_position(api, pid, lambda x: x == 0))
+    send("🧪 [%s] Hilega test cycle finished: bought 1 contract, stop and target placed and cancelled, closed." % T.MODE.upper())
+
+
+if __name__ == "__main__":
+    api = build_api()
+    if "--check" in sys.argv:
+        cmd_check(api)
+    elif "--test-order" in sys.argv:
+        cmd_test_order(api)
+    elif "--status" in sys.argv:
+        s = load_state()
+        print(json.dumps({k: s[k] for k in ("running", "tf", "trade", "manual", "reentry", "halted", "totals")}, indent=1))
+    else:
+        run_once(api, load_state())
