@@ -136,6 +136,7 @@ def route(sst, api, items):
                        "then type system %d.%s" % (size, w, where))
                 continue
             sst["system"] = w
+            sst["kb_removed"] = False
             save_state(sst)
             if w == 2:
                 H.send("🔁 %s is now ON%s. System 1 (TSI) is OFF." % (name_of(2), where))
@@ -155,6 +156,20 @@ def route(sst, api, items):
             continue
         rest.append((text, src))
     return rest
+
+
+def remove_buttons(sst):
+    """The TSI bot left two buttons (TSI 1h / TSI 45m) under the chat. System 2 is typed only, so they are removed once."""
+    if sst.get("kb_removed") or sst["system"] != 2:
+        return
+    try:
+        import requests
+        r = requests.post("https://api.telegram.org/bot%s/sendMessage" % H.TG_TOKEN, timeout=20,
+                          json={"chat_id": H.TG_CHAT_ID, "text": "⌨️ The TSI buttons are removed. Everything is typed now. Type codes for the list.",
+                                "reply_markup": {"remove_keyboard": True}})
+        sst["kb_removed"] = bool(r.json().get("ok"))
+    except Exception as e:
+        print("could not remove buttons:", str(e)[:100], flush=True)
 
 
 def main():
@@ -178,6 +193,7 @@ def main():
         rest = [(t, s) for t, s in items if system_word(t) is None]
     save_state(sst)
     safe_cross_alerts(sst)
+    remove_buttons(sst)
     save_state(sst)
     if sst["system"] == 2:
         H.read_telegram = lambda st: [t for t, s in rest if s == "telegram"]
