@@ -1,12 +1,12 @@
 {
- "running": false,
+ "running": true,
  "tf": 45,
  "trade": null,
  "manual": null,
  "reentry": false,
  "handled": [],
  "halted": false,
- "codes_date": "",
+ "codes_date": "2026-12-09",
  "totals": {
   "closed": 0,
   "wins": 0,
@@ -16,5 +16,13 @@
  },
  "warned": [
   "err|HTTPSConnectionPool(host='cdn-ind.testnet.deltaex.org', port"
- ]
+ ],
+ "pending": [],
+ "ptotals": {
+  "closed": 0,
+  "wins": 0,
+  "pts": 0.0,
+  "wallet": 0.0,
+  "days": {}
+ }
 }
