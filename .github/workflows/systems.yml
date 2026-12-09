@@ -48,6 +48,9 @@ jobs:
           DELTA_API_KEY: ${{ secrets.DELTA_API_KEY }}
           DELTA_API_SECRET: ${{ secrets.DELTA_API_SECRET }}
           DELTA_PROXY: ${{ secrets.DELTA_PROXY }}
+          DELTA_DEMO_API_KEY: ${{ secrets.DELTA_DEMO_API_KEY }}
+          DELTA_DEMO_API_SECRET: ${{ secrets.DELTA_DEMO_API_SECRET }}
+          DEMO_USE_PROXY: ${{ vars.DEMO_USE_PROXY }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           MODE: ${{ vars.MODE }}
