@@ -14,5 +14,7 @@
   "wallet": 0.0,
   "days": {}
  },
- "warned": []
+ "warned": [
+  "err|HTTPSConnectionPool(host='cdn-ind.testnet.deltaex.org', port"
+ ]
 }
