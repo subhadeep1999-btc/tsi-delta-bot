@@ -1,0 +1,84 @@
+name: systems
+
+# ONE workflow for both systems (system 1 = TSI bot, system 2 = Hilega bot) and the same Telegram bot.
+# cron-job.org starts it every 3 minutes. Put this file in .github/workflows/ .
+# By hand: Run workflow -> cmd = system 1 / system 2 / start / stop / 45m / 1h / SL / TARGET / continue / re-entry / exit / status / codes
+
+on:
+  workflow_dispatch:
+    inputs:
+      cmd:
+        description: "Type a code (system 1, system 2, start, stop, 45m, 1h, SL, TARGET, continue, re-entry, exit, status, codes). Empty = normal run."
+        default: ""
+        type: string
+      run:
+        description: "once = normal run | check = read-only test of system 2 | test-order = demo order test of system 2"
+        default: "once"
+        type: choice
+        options:
+          - once
+          - check
+          - test-order
+
+concurrency:
+  group: trading-bots
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: hilega_requirements.txt
+
+      - name: Install packages
+        run: pip install requests matplotlib
+
+      - name: Run the active system
+        env:
+          DELTA_API_KEY: ${{ secrets.DELTA_API_KEY }}
+          DELTA_API_SECRET: ${{ secrets.DELTA_API_SECRET }}
+          DELTA_PROXY: ${{ secrets.DELTA_PROXY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MODE: ${{ vars.MODE }}
+          LIVE_CONFIRM: ${{ vars.LIVE_CONFIRM }}
+          WALLET_ASSET: ${{ vars.WALLET_ASSET }}
+          INR_PER_USD: ${{ vars.INR_PER_USD }}
+          CAPITAL_INR: ${{ vars.CAPITAL_INR }}
+          BOT_PAUSE: ${{ vars.BOT_PAUSE }}
+          FULL_BUDGET: ${{ vars.FULL_BUDGET }}
+          MAX_LEVERAGE: ${{ vars.MAX_LEVERAGE }}
+          TSI_TIMEFRAME: ${{ vars.TSI_TIMEFRAME }}
+          EMA_ALERT: ${{ vars.EMA_ALERT }}
+          EMA3_ALERT: ${{ vars.EMA3_ALERT }}
+          EMA3_EVERY: ${{ vars.EMA3_EVERY }}
+          EMA3_LIVE: ${{ vars.EMA3_LIVE }}
+          SIGNAL_MAP: ${{ vars.SIGNAL_MAP }}
+          WAIT_MAX_SEC: ${{ vars.WAIT_MAX_SEC }}
+          LOT_BTC: ${{ vars.LOT_BTC }}
+          HG_LEVERAGE: ${{ vars.HG_LEVERAGE }}
+          TARGET_PTS: ${{ vars.TARGET_PTS }}
+          HG_WAIT_MAX_SEC: ${{ vars.HG_WAIT_MAX_SEC }}
+          CHART_CANDLES: ${{ vars.CHART_CANDLES }}
+          SYS_CMD: ${{ inputs.cmd }}
+        run: python systems.py --${{ inputs.run || 'once' }}
+
+      - name: Save bot memory
+        if: always()
+        run: |
+          git config user.name "trading-bots"
+          git config user.email "trading-bots@users.noreply.github.com"
+          for f in bot_state.json trades_log.csv hilega_state.json hilega_trades.csv systems_state.json; do [ -f "$f" ] && git add -f "$f"; done || true
+          git commit -m "bot state" || echo "nothing to save"
+          git pull --rebase || true
+          git push || true
