@@ -1,13 +1,29 @@
 {
  "running": true,
  "tf": 45,
- "trade": null,
+ "trade": {
+  "side": 1,
+  "entry": 46922.0,
+  "n": 4,
+  "cv": 0.001,
+  "opened_ts": 1796990400.6754494,
+  "since": 1796990400,
+  "src": "paper",
+  "paper": true,
+  "opened_label": "11 Dec 17:30 IST",
+  "sl": 46674.0,
+  "sl_id": null,
+  "tp": 47922.0,
+  "tp_id": null,
+  "cont": false
+ },
  "manual": null,
  "reentry": false,
  "handled": [
   "1796844600|45",
   "1796847300|45",
-  "1796866200|45"
+  "1796866200|45",
+  "1796990400|45"
  ],
  "halted": false,
  "codes_date": "2026-12-09",
