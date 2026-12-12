@@ -1,22 +1,7 @@
 {
  "running": true,
  "tf": 45,
- "trade": {
-  "side": 1,
-  "entry": 46787.0,
-  "n": 4,
-  "cv": 0.001,
-  "opened_ts": 1797028200.8900769,
-  "since": 1797028200,
-  "src": "paper",
-  "paper": true,
-  "opened_label": "12 Dec 04:00 IST",
-  "sl": 46386.5,
-  "sl_id": null,
-  "tp": 47787.0,
-  "tp_id": null,
-  "cont": false
- },
+ "trade": null,
  "manual": null,
  "reentry": false,
  "handled": [
@@ -44,14 +29,14 @@
  ],
  "pending": [],
  "ptotals": {
-  "closed": 7,
-  "wins": 3,
-  "pts": 943.5,
-  "wallet": 3.774,
+  "closed": 8,
+  "wins": 4,
+  "pts": 1943.5,
+  "wallet": 7.774,
   "days": {
    "2026-12-10": 1.016,
    "2026-12-11": 3.008,
-   "2026-12-12": -0.24999999999999997
+   "2026-12-12": 3.75
   }
  }
 }
