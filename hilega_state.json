@@ -39,7 +39,8 @@
   "days": {}
  },
  "warned": [
-  "err|HTTPSConnectionPool(host='cdn-ind.testnet.deltaex.org', port"
+  "err|HTTPSConnectionPool(host='cdn-ind.testnet.deltaex.org', port",
+  "err|HTTPSConnectionPool(host='api.india.delta.exchange', port=44"
  ],
  "pending": [],
  "ptotals": {
