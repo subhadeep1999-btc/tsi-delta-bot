@@ -48,7 +48,8 @@
  },
  "warned": [
   "err|HTTPSConnectionPool(host='cdn-ind.testnet.deltaex.org', port",
-  "err|HTTPSConnectionPool(host='api.india.delta.exchange', port=44"
+  "err|HTTPSConnectionPool(host='api.india.delta.exchange', port=44",
+  "err|HTTP 502: {\"raw\": \"<html>\\r\\n<head><title>502 Bad Gateway</t"
  ],
  "pending": [],
  "ptotals": {
