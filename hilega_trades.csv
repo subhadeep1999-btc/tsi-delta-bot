@@ -64,3 +64,4 @@ time_ist,mode,event,side,entry,exit,contracts,pts,wallet_pnl,note
 2026-12-20 03:15,live PAPER,OPEN,BUY,47207.5,,4,,,RED colour
 2026-12-20 05:45,live PAPER,CLOSE STOP LOSS hit,BUY,47207.5,46852.5,4,-355.0,-1.42,
 2026-12-20 06:15,live PAPER,OPEN,SELL,46983.0,,4,,,BLUE colour
+2026-12-20 18:45,live PAPER,CLOSE STOP LOSS hit,SELL,46983.0,47162.5,4,-179.5,-0.718,
