@@ -2,14 +2,15 @@
 systems.py - ONE Telegram bot, TWO systems.
 
   system 1 = the TSI bot (tsi_bot.py)        system 2 = the Hilega-Milega bot (hilega_bot.py)
-  Type  system 1  or  system 2  in Telegram (or in the GitHub "Run workflow" box). Only ONE system trades at a time.
+  system 3 = the TSI + EMA trend strategy (tsi_strat.py): paper trading by default, real money only after you type real + confirm
+  Type  system 1  or  system 2  or  system 3  in Telegram (or in the GitHub "Run workflow" box). Only ONE system trades at a time.
   The system you pick gets all your other typed codes. System 2 (Hilega) is the default; system 1 (TSI) works when you type  system 1.
   A switch is refused while Delta has an open position (close it first), so one system never inherits the other's trade.
 
   Candle-cross alert (always on, both systems): when a candle (1h for system 1, the chosen 45m/1h for system 2) opens on one side of
   the daily EMA(3) HIGH or LOW line and CLOSES on the other side, you get a message and a chart image (120 candles).
 
-Runs ONCE per call. cron-job.org calls it every 3 minutes through the GitHub workflow systems.yml.
+Runs ONCE per call. cron-job.org calls it every minute through the GitHub workflow systems.yml.
 """
 import os
 import re
@@ -19,6 +20,7 @@ import time
 
 import tsi_bot as T
 import hilega_bot as H
+import tsi_strat as S3
 
 STATE_FILE = T.env("SYSTEMS_STATE_FILE", "systems_state.json")
 SYS_CMD = T.env("SYS_CMD", "")                 # typed in the GitHub "Run workflow" box
@@ -49,7 +51,7 @@ def pieces(text):
 def system_word(text):
     """1, 2, 'ask' (which system?) or None."""
     t = re.sub(r"[\s_\-\.]+", "", (text or "").strip().lower().lstrip("/"))
-    m = re.fullmatch(r"(?:system|sys)([12])", t)
+    m = re.fullmatch(r"(?:system|sys)([123])", t)
     if m:
         return int(m.group(1))
     if t in ("system", "systems", "whichsystem", "system?"):
@@ -58,7 +60,7 @@ def system_word(text):
 
 
 def name_of(n):
-    return "SYSTEM 1 (TSI bot)" if n == 1 else "SYSTEM 2 (Hilega-Milega bot)"
+    return {1: "SYSTEM 1 (TSI bot)", 2: "SYSTEM 2 (Hilega-Milega bot)", 3: "SYSTEM 3 (TSI + EMA trend strategy)"}[n]
 
 
 # ============================ candle crossing the daily EMA(3) high / low ============================
@@ -99,6 +101,8 @@ def cross_alerts(sst, tf):
 
 
 def safe_cross_alerts(sst):
+    if sst["system"] == 3:
+        return
     try:
         tf = 60 if sst["system"] == 1 else H.load_state()["tf"]
         cross_alerts(sst, tf)
@@ -117,15 +121,20 @@ def route(sst, api, items):
         w = system_word(text)
         where = "" if src == "telegram" else " (typed in GitHub)"
         if w == "ask":
-            H.send("ℹ️ %s is ON%s. Type system 1 or system 2 to change." % (name_of(sst["system"]), ""))
+            H.send("ℹ️ %s is ON%s. Type system 1, system 2 or system 3 to change." % (name_of(sst["system"]), ""))
             continue
-        if w in (1, 2):
+        if w in (1, 2, 3):
             if w == sst["system"]:
-                if w == 2 and not H.load_state()["running"]:
+                if w == 3:
+                    H.send("ℹ️ %s is already ON. Type help for the codes." % name_of(3))
+                elif w == 2 and not H.load_state()["running"]:
                     H.send("ℹ️ %s is already selected%s. Starting it now." % (name_of(2), where))
                     rest.insert(0, ("start", src))
                 else:
                     H.send("ℹ️ %s is already ON." % name_of(w))
+                continue
+            if sst["system"] == 3 and S3.busy():
+                H.send("⛔ Not switched. System 3 has an open trade or a waiting order. Type exit first, then system %d.%s" % (w, where))
                 continue
             pid, cv, tick = api.product()
             size, _ = api.position(pid)
@@ -136,14 +145,27 @@ def route(sst, api, items):
             sst["system"] = w
             sst["kb_removed"] = False
             save_state(sst)
-            if w == 2:
+            if w != 3:
+                s3 = S3.load_state()
+                if s3["cfg"]["running"]:
+                    s3["cfg"]["running"] = False
+                    S3.save_state(s3)
+            if w == 3:
+                hs = H.load_state()
+                hs["running"] = False
+                H.save_state(hs)
+                H.send("🔁 %s is now ON%s. Systems 1 and 2 are OFF.\nIt is STOPPED and in PAPER mode. Type help, set what you need, then type start." % (name_of(3), where))
+            elif w == 2:
                 H.send("🔁 %s is now ON%s. System 1 (TSI) is OFF." % (name_of(2), where))
                 rest.insert(0, ("start", src))                    # starts Hilega, sends the codes once a day
             else:
                 hs = H.load_state()
                 hs["running"] = False
                 H.save_state(hs)
-                H.send("🔁 %s is now ON%s. System 2 (Hilega) is OFF." % (name_of(1), where))
+                H.send("🔁 %s is now ON%s. Systems 2 and 3 are OFF." % (name_of(1), where))
+            continue
+        if sst["system"] == 3:                                   # system 3 reads everything else itself (help, settings, start, stop ...)
+            rest.append((text, src))
             continue
         c = H.parse_command(text)
         if c == "codes":
@@ -196,7 +218,9 @@ def main():
     safe_cross_alerts(sst)
     remove_buttons(sst)
     save_state(sst)
-    if sst["system"] == 2:
+    if sst["system"] == 3:
+        S3.run(rest, api)
+    elif sst["system"] == 2:
         H.read_telegram = lambda st: [t for t, s in rest if s == "telegram"]
         H.HG_CMD = ";".join(t for t, s in rest if s == "github")
         H.run_once(api, H.load_state())
