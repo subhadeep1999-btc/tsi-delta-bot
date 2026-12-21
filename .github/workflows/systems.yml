@@ -1,14 +1,16 @@
 name: systems
 
-# ONE workflow for both systems (system 1 = TSI bot, system 2 = Hilega bot) and the same Telegram bot.
-# cron-job.org starts it every 3 minutes. Put this file in .github/workflows/ .
-# By hand: Run workflow -> cmd = system 1 / system 2 / start / stop / 45m / 1h / SL / TARGET / continue / re-entry / exit / status / codes
+# ONE workflow for all systems (system 1 = TSI bot, system 2 = Hilega bot, system 3 = TSI + EMA strategy) and the same Telegram bot.
+# cron-job.org starts it EVERY MINUTE (24 hours). Put this file in .github/workflows/ .
+# The saved memory files (state + trades) are ENCRYPTED with the secret STATE_KEY before they are committed, so a public repo shows only unreadable files.
+# Add the secret once: repo > Settings > Secrets and variables > Actions > New repository secret > name STATE_KEY, value = a long random password. Never change it later.
+# By hand: Run workflow -> cmd = system 1 / system 2 / system 3 / start / stop / help / status / exit  (system 3: help shows the numbered settings)
 
 on:
   workflow_dispatch:
     inputs:
       cmd:
-        description: "Type a code (system 1, system 2, start, stop, 45m, 1h, SL, TARGET, continue, re-entry, exit, status, codes). Empty = normal run."
+        description: "Type a code (system 1, system 2, system 3, start, stop, help, status, exit ...). Empty = normal run."
         default: ""
         type: string
       run:
@@ -42,6 +44,23 @@ jobs:
 
       - name: Install packages
         run: pip install requests matplotlib
+
+      - name: Unlock bot memory
+        id: unlock
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          FILES="bot_state.json trades_log.csv hilega_state.json hilega_trades.csv systems_state.json tsi_strat_state.json tsi_strat_trades.csv"
+          if [ -n "$STATE_KEY" ]; then
+            for f in $FILES; do
+              if [ -f "$f.enc" ]; then
+                openssl enc -d -aes-256-cbc -pbkdf2 -pass env:STATE_KEY -in "$f.enc" -out "$f" || { echo "Could not unlock $f.enc - is STATE_KEY the same as before?"; exit 1; }
+              fi
+              if [ -f "$f" ]; then sha256sum "$f" | cut -d' ' -f1 > "$f.sha"; fi
+            done
+          else
+            echo "::warning::STATE_KEY is not set. The bot memory is saved as plain files (readable in a public repo)."
+          fi
 
       - name: Run the active system
         env:
@@ -77,11 +96,29 @@ jobs:
         run: python systems.py --${{ inputs.run || 'once' }}
 
       - name: Save bot memory
-        if: always()
+        if: always() && steps.unlock.outcome == 'success'
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
         run: |
           git config user.name "trading-bots"
           git config user.email "trading-bots@users.noreply.github.com"
-          for f in bot_state.json trades_log.csv hilega_state.json hilega_trades.csv systems_state.json; do [ -f "$f" ] && git add -f "$f"; done || true
+          FILES="bot_state.json trades_log.csv hilega_state.json hilega_trades.csv systems_state.json tsi_strat_state.json tsi_strat_trades.csv"
+          if [ -n "$STATE_KEY" ]; then
+            for f in $FILES; do
+              if [ -f "$f" ]; then
+                new=$(sha256sum "$f" | cut -d' ' -f1)
+                if [ ! -f "$f.enc" ] || [ "$new" != "$(cat "$f.sha" 2>/dev/null)" ]; then
+                  openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:STATE_KEY -in "$f" -out "$f.enc"
+                fi
+                git rm -q --cached --ignore-unmatch "$f" || true
+                git add -f "$f.enc"
+              fi
+            done
+          else
+            for f in $FILES; do
+              if [ -f "$f" ]; then git add -f "$f"; fi
+            done
+          fi
           git commit -m "bot state" || echo "nothing to save"
           git pull --rebase || true
           git push || true
