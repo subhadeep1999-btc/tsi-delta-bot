@@ -44,7 +44,8 @@ import tsi_bot as T
 
 STATE_FILE = T.env("TS_STATE_FILE", "tsi_strat_state.json")
 TRADE_LOG = T.env("TS_TRADE_LOG", "tsi_strat_trades.csv")
-WAIT_MAX_SEC = T.env("TS_WAIT_MAX_SEC", 100)       # a run that starts at most this long before a candle close waits for it
+WAIT_MAX_SEC = T.env("TS_WAIT_MAX_SEC", 100)
+TOUCH_PAPER = True        # paper mode: stop loss / target / flip / re-entries happen at the TOUCH (1-minute candles + live price), like the exchange does in real mode       # a run that starts at most this long before a candle close waits for it
 PROBE_MAX_SEC = 90                                  # after the close, how long it keeps asking Delta for the finished candle
 MAX_ENTRY_AGE = 600                                 # a REAL entry is never opened when the signal is older than this (seconds)
 CATCH_UP_MAX = 6                                    # most candles handled in one run
@@ -473,6 +474,7 @@ def step(st, bars, tsi, sg, e1, k, opener=None):
     pend_used = pend
     flip_info = None
 
+    touch = TOUCH_PAPER and st["mode"] == "paper"
     ext = st.get("ext_exit")                                   # a stop/target that the exchange filled between two candles
     if ext and ext["bar_end"] == b["end"]:
         exited, exited_ext = ext["rec"], True
@@ -481,14 +483,14 @@ def step(st, bars, tsi, sg, e1, k, opener=None):
 
     # 1) orders waiting from before: stop / target of the open trade, or the same-direction stop order
     if pos:
-        r = check_exit(pos, P, 0.0) if b["end"] > pos.get("skip_end", 0) else None
+        r = check_exit(pos, P, 0.0) if (b["end"] > pos.get("skip_end", 0) and not touch) else None
         if r:
             exited = make_rec(pos, r[0], r[1], b["end"])
             ev.append(("exit", exited))
             if r[1] == "SL" and pos.get("flip"):
                 flip_info = (pos["flip"]["long"], r[0])
             pos = None
-    elif pend and not real:
+    elif pend and not real and not touch:
         f = hit(P, pend["entry"], "ge" if pend["long"] else "le", 0.0)
         if f:
             pos = new_pos(cfg, 1 if pend["long"] else -1, f[1], pend["sl"], pend["tp"], "same", b["end"], "RE-ENTRY (same direction)")
@@ -1013,15 +1015,20 @@ def ghost_watch(api, st, data, now):
     if why == "SL" and pos.get("flip") and cfg["running"]:
         ghost_flip(api, st, data, pos, px, t_exit, now)
         return
-    be = (int(t_bar) // bar + 1) * bar
-    if st["last_end"] and be <= st["last_end"]:
-        be = st["last_end"] + bar
-    st["ext_exit"] = {"bar_end": be, "rec": rec}
-    if why == "TP" or not follow_possible(cfg, cur, pos):
+    kind, obj, ncur = build_followup(cfg, cur, data[0], pos, rec, int(t_exit))
+    if kind is None:
         st["ghost"] = None
         H.send("👻 The skipped trade is finished. The cycle is complete. New signals are taken again.")
+        return
+    st["cur"] = ncur
+    if kind in ("flip", "re"):
+        st["pos"] = obj
+        ev = [("entry", dict(obj, why="the skipped trade hit its stop loss, trade in the opposite direction"))]
     else:
-        H.send("👻 The re-entry you set is decided at the %s candle close." % tf_word(cfg["tf"]))
+        st["pend"] = obj
+        ev = [("pend", dict(obj))]
+    out = real_events(api, st, ev, {"end": int(t_exit)})
+    send_events(st, out, data, len(data[0]) - 1)
 
 
 def ghost_housekeeping(st):
@@ -1083,9 +1090,24 @@ def real_reconcile(api, st, data, c15, now):
     rec["real"] = True
     book(st, rec)
     st["pos"] = None
-    bar = st["cfg"]["tf"] * 60
-    st["ext_exit"] = {"bar_end": (int(now) // bar + 1) * bar, "rec": rec}
     H.send(exit_text(st, rec))
+    real_followups(api, st, data, rec, pos, int(now))
+
+
+def real_followups(api, st, data, rec, pos, t):
+    """A trade was closed by its stop loss: the reverse re-entry / waiting same-direction order starts NOW (not at the candle close)."""
+    kind, obj, ncur = build_followup(st["cfg"], st["cur"], data[0], pos, rec, t)
+    if kind is None:
+        return
+    st["cur"] = ncur
+    if kind in ("flip", "re"):
+        st["pos"] = obj
+        ev = [("entry", dict(obj, why="the stop loss was hit, " + ("flipped at the stop price" if kind == "flip" else "trade in the opposite direction")))]
+    else:
+        st["pend"] = obj
+        ev = [("pend", dict(obj))]
+    out = real_events(api, st, ev, {"end": int(t)})
+    send_events(st, out, data, len(data[0]) - 1)
 
 
 # ============================ chart ============================
@@ -1177,7 +1199,7 @@ def totals_line(st):
 def entry_text(st, pos, why, b, tsi_v, sig_v, e1_v):
     cfg = st["cfg"]
     head = "🟢" if pos["side"] == 1 else "🔴"
-    lines = ["%s %s · %s · %s" % (head, pos["label"], tf_word(cfg["tf"]), T.ist(b["end"], "%d %b %H:%M")), LINE,
+    lines = ["%s %s · %s · %s" % (head, pos["label"], tf_word(cfg["tf"]), T.ist(pos["t"], "%d %b %H:%M")), LINE,
              "%s · %s" % ("💰 REAL TRADE" if pos.get("real") else "📝 Paper trade", why)]
     if pos.get("signal_price") is not None:
         lines.append("Entry   %s  (open of the next candle%s)" % (n1(pos["entry"]), ", price approximated" if pos.get("approx") else ""))
@@ -1194,12 +1216,13 @@ def entry_text(st, pos, why, b, tsi_v, sig_v, e1_v):
         lines.append("TSI %.2f · signal %.2f" % (tsi_v, sig_v))
     if pos.get("flip"):
         lines.append("🔁 Flip ON: if the stop is hit this becomes a %s at %s" % ("BUY" if pos["flip"]["long"] else "SELL", n1(pos["flip"]["stop"])))
-    if pos["kind"] in ("signal", "counter", "re") and b.get("end"):
-        delay = time.time() - b["end"]
+    if pos["kind"] in ("signal", "counter", "re", "flip", "same") and pos.get("t"):
+        delay = time.time() - pos["t"]
+        what = "the candle close" if pos["kind"] in ("signal", "counter") else "the touch"
         if 0 <= delay <= 900:
-            lines.append("⏱ taken %d s after the candle close" % delay)
+            lines.append("⏱ taken %d s after %s" % (delay, what))
         elif delay > 900:
-            lines.append("⏱ catching up (%d min after the close)" % (delay // 60))
+            lines.append("⏱ catching up (%d min after %s)" % (delay // 60, what))
     return "\n".join(lines)
 
 
@@ -1396,6 +1419,135 @@ def load_data_since(cfg, ts):
     return T.aggregate(c15, cfg["tf"]), c15
 
 
+def k_at(bars, t):
+    """How many finished candles there were at moment t (so bars[k-1] is the last finished candle then)."""
+    k = 0
+    for b in bars:
+        if b["end"] <= t:
+            k += 1
+        else:
+            break
+    return k
+
+
+def live_price(api):
+    try:
+        res = delta_get("/v2/tickers/%s" % T.SYMBOL, None, 15).get("result", {})
+        return float(res.get("mark_price") or res.get("close"))
+    except Exception as e:
+        print("live price failed:", str(e)[:100], flush=True)
+        return None
+
+
+def build_followup(cfg, cur, bars, pos, rec, t):
+    """The trade `pos` was closed by `rec` at moment t. What do your settings say happens next? -> (kind, new trade / waiting order, new cur).
+    kind: 'flip' | 're' (reverse re-entry) | 'pend' (same-direction waiting order) | None. Only a stop loss starts anything."""
+    if rec["why"] != "SL" or not cfg["running"]:
+        return None, None, cur
+    px = rec["exit"]
+    kb = k_at(bars, t)
+    if pos.get("flip"):
+        side = 1 if pos["flip"]["long"] else -1
+        sl, tp = levels(cfg, "", bars, kb, side, px)
+        fl = new_pos(cfg, side, px, sl, tp, "flip", int(t), "FLIP %s (after the stop loss)" % ("BUY" if side == 1 else "SELL"))
+        fl["replay"] = pos.get("replay")
+        return "flip", fl, {"entry": px, "sl": sl, "tp": tp, "long": side == 1, "is_re": True, "same_on": False, "is_same": cur["is_same"]}
+    if cfg["re_on"] and not cur["is_re"]:
+        side = -1 if cur["long"] else 1
+        sl, tp = levels(cfg, "re_", bars, kb, side, px)
+        rp = new_pos(cfg, side, px, sl, tp, "re", int(t), "RE-ENTRY %s (reverse after the stop loss)" % ("BUY" if side == 1 else "SELL"))
+        rp["replay"] = pos.get("replay")
+        return "re", rp, {"entry": px, "sl": sl, "tp": tp, "long": side == 1, "is_re": True, "same_on": False, "is_same": cur["is_same"]}
+    if cur["same_on"] and not cur["is_same"]:
+        return "pend", {"long": cur["long"], "entry": cur["entry"], "sl": cur["sl"], "tp": cur["tp"], "t": int(t), "replay": pos.get("replay")}, cur
+    return None, None, cur
+
+
+def touch_process(st, data, cs, lp=None):
+    """PAPER mode. cs = finished 1-minute candles in time order (t, o, h, l, c); lp = the live price (the minute that is not finished yet).
+    Stop loss / target are booked at the touch, then at once the flip, the reverse re-entry or the waiting same-direction order; a waiting order
+    fills when the price comes back. Returns events like step(): ('exit', rec) ('entry', pos+why) ('pend', dict). Booking is done by the caller."""
+    cfg = st["cfg"]
+    bars = data[0]
+    ev = []
+    now = int(time.time())
+    seq = [(c[0], c[0] + 60, path_of({"o": c[1], "h": c[2], "l": c[3], "c": c[4]})) for c in cs]
+    if lp is not None:
+        seq.append((None, None, [lp, lp, lp, lp]))
+    for t0, t1, P in seq:
+        pos, pend = st["pos"], st["pend"]
+        live = t0 is None
+        if pos:
+            if pos.get("ghost") or pos.get("real"):
+                return ev
+            if t1 is not None and t1 <= pos["t"]:
+                continue                                       # this minute ended before the trade existed
+            r = check_exit(pos, P, 0.0)
+            if not r:
+                if t1:
+                    pos["watch_t"] = t1
+                continue
+            px, why = r
+            if live:
+                px, t1 = (pos["sl"] if why == "SL" else pos["tp"]), now
+            rec = make_rec(pos, px, why, t1)
+            ev.append(("exit", rec))
+            st["pos"] = None
+            kind, obj, ncur = build_followup(cfg, st["cur"], bars, pos, rec, t1)
+            st["cur"] = ncur
+            if kind in ("flip", "re"):
+                obj["watch_t"] = t1
+                st["pos"] = obj
+                ev.append(("entry", dict(obj, why="the stop loss was touched, " + ("flipped at the stop price" if kind == "flip" else "trade in the opposite direction"))))
+            elif kind == "pend":
+                obj["watch_t"] = t1
+                st["pend"] = obj
+                ev.append(("pend", dict(obj)))
+        elif pend:
+            if pend.get("order_id"):
+                return ev                                      # a real exchange order: the exchange fills it
+            if t1 is not None and t1 <= pend.get("t", 0):
+                continue
+            f = hit(P, pend["entry"], "ge" if pend["long"] else "le", 0.0)
+            if not f:
+                if t1:
+                    pend["watch_t"] = t1
+                continue
+            ft = t1 or now
+            pos = new_pos(cfg, 1 if pend["long"] else -1, f[1], pend["sl"], pend["tp"], "same", ft, "RE-ENTRY (same direction)")
+            pos["replay"] = pend.get("replay")
+            pos["watch_t"] = ft
+            st["cur"] = {"entry": pend["entry"], "sl": pend["sl"], "tp": pend["tp"], "long": pend["long"], "is_re": True,
+                         "same_on": st["cur"]["same_on"], "is_same": True}
+            st["pend"], st["pos"] = None, pos
+            ev.append(("entry", dict(pos, why="the price came back to the original entry price")))
+            r = check_exit(pos, P, f[0]) if not live else None
+            if r:
+                ev.append(("exit", make_rec(pos, r[0], r[1], ft)))
+                st["pos"] = None
+        else:
+            break
+    return ev
+
+
+def paper_watch(st, data, api, now):
+    """Every run in paper mode: did the price touch the stop loss / target of the open paper trade, or the level of the waiting order?"""
+    obj = st["pos"] or st["pend"]
+    if st["mode"] != "paper" or not TOUCH_PAPER or not obj or obj.get("ghost") or obj.get("real") or obj.get("order_id"):
+        return
+    t0 = int(obj.get("watch_t") or obj.get("t") or now)
+    t0 -= t0 % 60
+    try:
+        cs = fetch_1m(t0, int(now))
+    except Exception as e:
+        print("touch candles failed:", str(e)[:100], flush=True)
+        return
+    ev = touch_process(st, data, cs, live_price(api))
+    if ev:
+        save_state(st)
+        send_events(st, ev, data, len(data[0]) - 1)
+
+
 def do_replay(st, p):
     """Catch up an older trade: take the signal candle you name, build the trade from it and walk forward with the normal rules. Paper only."""
     cfg = st["cfg"]
@@ -1433,31 +1585,49 @@ def do_replay(st, p):
     saved = json.loads(json.dumps({k: st[k] for k in ("pos", "pend", "cur", "ext_exit", "replay")}))
     st["replay"] = {"t": sb["t"], "side": side, "active": True}
     opener = lambda kk: open_price(bars, kk)
+    data = (bars, tsi, sg, e1, e2)
+    events, _x = step(st, bars, tsi, sg, e1, k0, opener)             # the signal candle: the trade is built from it
+    if st["pos"] is None:
+        st.update(saved)
+        down = e1[k0] is not None and sb["c"] < e1[k0]
+        why = ("Buy in DOWNTREND is switched off (setting 24)." if side == 1 and down and not cfg["bd_allow"] else
+               "Sell in UPTREND is switched off (setting 32)." if side == -1 and not down and e1[k0] is not None and not cfg["su_allow"] else
+               "The settings do not allow this trade.")
+        return notes + ["⚠️ No trade was built from that candle. %s" % why]
+    events = list(events)
+    t_in = st["pos"]["t"]
+    try:
+        cs_all = fetch_1m(t_in - t_in % 60, int(time.time())) if TOUCH_PAPER else []
+    except Exception as e:
+        st.update(saved)
+        return notes + ["❌ Could not read the 1-minute candles: %s. Send the line again in a minute." % str(e)[:150]]
+    ci = 0
+    for k in range(k0 + 1, len(bars)):
+        mins = []
+        while ci < len(cs_all) and cs_all[ci][0] < bars[k]["end"]:
+            if cs_all[ci][0] >= bars[k]["t"]:
+                mins.append(cs_all[ci])
+            ci += 1
+        if mins and (st["pos"] or st["pend"]):
+            events += touch_process(st, data, mins)                  # stop loss / target / flip / re-entries at the touch
+        ev, _x = step(st, bars, tsi, sg, e1, k, opener)              # signals at the candle close
+        events += ev
     lines = []
-    for k in range(k0, len(bars)):
-        ev, _x = step(st, bars, tsi, sg, e1, k, opener)
-        if k == k0 and st["pos"] is None:
-            st.update(saved)
-            down = e1[k0] is not None and sb["c"] < e1[k0]
-            why = ("Buy in DOWNTREND is switched off (setting 24)." if side == 1 and down and not cfg["bd_allow"] else
-                   "Sell in UPTREND is switched off (setting 32)." if side == -1 and not down and e1[k0] is not None and not cfg["su_allow"] else
-                   "The settings do not allow this trade.")
-            return notes + ["⚠️ No trade was built from that candle. %s" % why]
-        for name, d in ev:
-            if name == "entry":
-                lines.append("%s ENTRY %s · %s · entry %s · stop %s · target %s" % (
-                    "🟢" if d["side"] == 1 else "🔴", d["label"], T.ist(d["t"], "%d %b %H:%M"), n1(d["entry"]),
-                    n1(d["sl"]) if d["sl"] is not None else "none", n1(d["tp"]) if d["tp"] is not None else "none"))
-            elif name == "exit":
-                d["replay"] = True
-                book(st, d)
-                lines.append("%s %s · %s · %s → %s · %s pts" % (
-                    "✅" if d["usd"] > 0 else "❌", {"SL": "STOP LOSS", "TP": "TARGET"}.get(d["why"], d["why"].upper()), T.ist(d["t_out"], "%d %b %H:%M"),
-                    n1(d["entry"]), n1(d["exit"]), pts_txt(d["pts"])))
-            elif name == "pend":
-                lines.append("⏳ waiting order (same direction) at %s" % n1(d["entry"]))
-            elif name == "pend_cancel":
-                lines.append("🚫 waiting order cancelled")
+    for name, d in events:
+        if name == "entry":
+            lines.append("%s ENTRY %s · %s · entry %s · stop %s · target %s" % (
+                "🟢" if d["side"] == 1 else "🔴", d["label"], T.ist(d["t"], "%d %b %H:%M"), n1(d["entry"]),
+                n1(d["sl"]) if d["sl"] is not None else "none", n1(d["tp"]) if d["tp"] is not None else "none"))
+        elif name == "exit":
+            d["replay"] = True
+            book(st, d)
+            lines.append("%s %s · %s · %s → %s · %s pts" % (
+                "✅" if d["usd"] > 0 else "❌", {"SL": "STOP LOSS", "TP": "TARGET"}.get(d["why"], d["why"].upper()), T.ist(d["t_out"], "%d %b %H:%M"),
+                n1(d["entry"]), n1(d["exit"]), pts_txt(d["pts"])))
+        elif name == "pend":
+            lines.append("⏳ waiting order (same direction) at %s" % n1(d["entry"]))
+        elif name == "pend_cancel":
+            lines.append("🚫 waiting order cancelled")
     st["last_end"] = bars[-1]["end"]
     head = ["🔁 CATCH-UP · %s signal candle %s–%s" % ("BUY" if side == 1 else "SELL", T.ist(sb["t"], "%d %b %H:%M"), T.ist(sb["end"], "%H:%M")), LINE]
     if len(lines) > 14:
@@ -1638,6 +1808,8 @@ def apply_commands(st, texts, api, data_fn):
                     px, why = bars[-1]["c"], "manual"
                     if pos.get("real"):
                         px, _w = real_close(api, pos, bars[-1]["c"])
+                    else:
+                        px = live_price(api) or px
                     rec = make_rec(pos, px, "manual", bars[-1]["end"])
                     book(st, rec)
                     st["pos"], st["pend"], st["ext_exit"] = None, None, None
@@ -1757,10 +1929,10 @@ def run(items, api=None):
         if st["mode"] == "real" and api is not None:
             real_reconcile(api, st, (bars, tsi, sg, e1, e2), c15, time.time())
             ghost_watch(api, st, (bars, tsi, sg, e1, e2), time.time())
+        else:
+            paper_watch(st, (bars, tsi, sg, e1, e2), api, time.time())
         advance(st, (bars, tsi, sg, e1, e2), api)
         ghost_housekeeping(st)
-        if st["mode"] == "paper":
-            touch_alerts(st, c15)
         if want_status:
             status_card(st, (bars, tsi, sg, e1, e2))
         st["problem_n"] = 0
