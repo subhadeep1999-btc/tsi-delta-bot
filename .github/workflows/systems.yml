@@ -120,5 +120,12 @@ jobs:
             done
           fi
           git commit -m "bot state" || echo "nothing to save"
-          git pull --rebase || true
-          git push || true
+          ok=0
+          for i in 1 2 3 4; do
+            git pull --rebase -X theirs && git push && ok=1 && break
+            git rebase --abort 2>/dev/null || true
+            echo "save attempt $i failed, retrying"; sleep $((i*3))
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::BOT MEMORY WAS NOT SAVED (push failed 4 times)"; exit 1
+          fi
