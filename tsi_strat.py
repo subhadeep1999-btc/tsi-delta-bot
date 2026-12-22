@@ -222,6 +222,7 @@ def load_state():
     st.setdefault("history", [])
     st.setdefault("problem_at", 0)
     st.setdefault("problem_n", 0)
+    st.setdefault("replay", None)
     st.setdefault("alerted", "")
     return st
 
@@ -423,7 +424,7 @@ def new_pos(cfg, side, price, sl, tp, kind, t, label="", flip=None):
 
 def make_rec(pos, px, why, ts):
     return {"side": pos["side"], "kind": pos["kind"], "entry": pos["entry"], "exit": px, "why": why, "qty": pos["qty"],
-            "t_in": pos["t"], "t_out": ts, "label": pos.get("label", ""), "real": bool(pos.get("real")), "ghost": bool(pos.get("ghost"))}
+            "t_in": pos["t"], "t_out": ts, "label": pos.get("label", ""), "real": bool(pos.get("real")), "ghost": bool(pos.get("ghost")), "replay": bool(pos.get("replay"))}
 
 
 def book(st, rec):
@@ -504,6 +505,12 @@ def step(st, bars, tsi, sg, e1, k, opener=None):
     ok = k >= 1 and tsi[k] is not None and tsi[k - 1] is not None
     buy = bool(ok and tsi[k - 1] <= sg[k - 1] and tsi[k] > sg[k])
     sell = bool(ok and tsi[k - 1] >= sg[k - 1] and tsi[k] < sg[k])
+    rp = st.get("replay")
+    if rp and rp.get("active"):                                # catch-up of an older trade: only the signal you gave is taken, then nothing until its cycle is over
+        if b["t"] == rp["t"]:
+            buy, sell = rp["side"] == 1, rp["side"] == -1
+        elif pos is not None or pend is not None:
+            buy = sell = False
     up = e1[k] is not None and b["c"] >= e1[k]
     down = e1[k] is not None and b["c"] < e1[k]
     can_enter = ((not cfg["hold"]) or pos is None) and not (pos and pos.get("ghost"))
@@ -559,6 +566,8 @@ def step(st, bars, tsi, sg, e1, k, opener=None):
         pos["trend"] = trend
         pos["signal_price"] = b["c"]
         pos["approx"] = not exact
+        if rp and rp.get("active") and b["t"] == rp["t"]:
+            pos["replay"] = True
         same_on = cfg["re_buy_up"] if go_long_n else (cfg["re_sell_dn"] if go_short_n else False)
         cur = {"entry": ep, "sl": sl, "tp": tp, "long": side == 1, "is_re": False, "same_on": bool(same_on), "is_same": False}
         ev.append(("entry", dict(pos, why="TSI crossed %s" % ("up (BUY)" if side == 1 else "down (SELL)"))))
@@ -578,6 +587,8 @@ def step(st, bars, tsi, sg, e1, k, opener=None):
         cur = {"entry": pos["entry"], "sl": pos["sl"], "tp": pos["tp"], "long": pos["side"] == 1, "is_re": True, "same_on": False, "is_same": cur["is_same"]}
 
     st["pos"], st["pend"], st["cur"] = pos, pend, cur
+    if rp and rp.get("active") and pos is None and pend is None and b["t"] > rp["t"] and not st.get("ext_exit"):
+        rp["active"] = False                                   # the cycle of the caught-up trade is over: normal signals again
     for name, d in ev:
         if name == "exit" and not d.get("t_out"):
             d["t_out"] = b["end"]
@@ -1196,7 +1207,7 @@ def exit_text(st, rec):
     why = {"SL": "STOP LOSS HIT", "TP": "TARGET HIT", "reverse": "CLOSED (opposite signal)", "manual": "CLOSED BY YOU"}.get(rec["why"], rec["why"].upper())
     icon = "👻" if rec.get("ghost") else ("✅" if rec["usd"] > 0 else "❌")
     return "\n".join(["%s %s · %s · %s" % (icon, why, "BUY" if rec["side"] == 1 else "SELL", T.ist(rec["t_out"], "%d %b %H:%M")), LINE,
-                      "%s" % ("💰 REAL TRADE" if rec.get("real") else ("👻 GHOST trade (skipped, never traded)" if rec.get("ghost") else "📝 Paper trade")),
+                      "%s" % ("💰 REAL TRADE" if rec.get("real") else ("👻 GHOST trade (skipped, never traded)" if rec.get("ghost") else ("📝 Paper trade (catch-up of the older signal)" if rec.get("replay") else "📝 Paper trade"))),
                       "Entry %s → Exit %s" % (n1(rec["entry"]), n1(rec["exit"])),
                       "Result %s pts · %s after fees (%s BTC)" % (pts_txt(rec["pts"]), usd_txt(rec["usd"]), rec["qty"]),
                       "Not counted in your totals." if rec.get("ghost") else totals_line(st)])
@@ -1224,6 +1235,7 @@ def help_texts(st):
             cur = []
         cur += part
     cur += ["", LINE, "start · stop · exit · status", "settings · trades · defaults · reset", "real · confirm · paper   (real = real money on Delta)",
+            "replay 5 dec 22:30 buy  (catch up an older signal candle: date, the candle's open time in IST, buy or sell)",
             "system 1 / system 2 / system 3"]
     msgs.append("\n".join(cur))
     return msgs
@@ -1261,17 +1273,75 @@ def trades_text(st):
         out.append("No closed trades yet.")
     for r in rows:
         out.append("%s %s %s→%s · %s pts · %s · %s%s" % ("🟢" if r["side"] == 1 else "🔴", T.ist(r["t_out"], "%d %b %H:%M"), n1(r["entry"]), n1(r["exit"]),
-                                                          pts_txt(r["pts"]), usd_txt(r["usd"]), r["why"], " · REAL" if r.get("real") else (" · GHOST (not traded)" if r.get("ghost") else "")))
+                                                          pts_txt(r["pts"]), usd_txt(r["usd"]), r["why"], " · REAL" if r.get("real") else (" · GHOST (not traded)" if r.get("ghost") else (" · CATCH-UP" if r.get("replay") else ""))))
     out.append(totals_line(st))
     return "\n".join(out)
 
 
 # ============================ typed codes ============================
+MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+
+
+def parse_replay(rest):
+    """'5 dec 22:30 buy' / '2026-12-05 22:33 sell' / '05/12 22:30 buy' (time = IST) -> ('replay', epoch of that moment, side, readable) or ('err', msg)."""
+    import calendar
+    import datetime as dt
+    s = " %s " % rest.strip().lower()
+    side = None
+    m = re.search(r"\b(buy|long|sell|short)\b", s)
+    if m:
+        side = 1 if m.group(1) in ("buy", "long") else -1
+        s = s[:m.start()] + " " + s[m.end():]
+    m = re.search(r"\b(\d{1,2}):(\d{2})\s*(am|pm)?", s)
+    if not m:
+        return ("err", "Give the candle time like 22:30 (IST). Example:  replay 5 dec 22:30 buy")
+    hh, mi = int(m.group(1)), int(m.group(2))
+    if m.group(3) == "pm" and hh < 12:
+        hh += 12
+    if m.group(3) == "am" and hh == 12:
+        hh = 0
+    s = s[:m.start()] + " " + s[m.end():]
+    now_ist = dt.datetime.utcfromtimestamp(time.time() + 19800)
+    y = mo = d = None
+    m = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", s)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if d is None:
+        m = re.search(r"\b(\d{1,2})\s*[/.\-]\s*(\d{1,2})(?:\s*[/.\-]\s*(\d{2,4}))?\b", s)
+        if m:
+            d, mo = int(m.group(1)), int(m.group(2))
+            y = (int(m.group(3)) + (2000 if int(m.group(3)) < 100 else 0)) if m.group(3) else None
+    if d is None:
+        m = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s*([a-z]{3,9})\.?(?:\s+(\d{4}))?\b", s)
+        if m and m.group(2)[:3] in MONTHS:
+            d, mo = int(m.group(1)), MONTHS[m.group(2)[:3]]
+            y = int(m.group(3)) if m.group(3) else None
+    if d is None:
+        m = re.search(r"\b([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?\b", s)
+        if m and m.group(1)[:3] in MONTHS:
+            mo, d = MONTHS[m.group(1)[:3]], int(m.group(2))
+            y = int(m.group(3)) if m.group(3) else None
+    if d is None:
+        return ("err", "Give the date like 5 dec or 05/12/2026. Example:  replay 5 dec 22:30 buy")
+    try:
+        year = y or now_ist.year
+        when = dt.datetime(year, mo, d, hh, mi)
+        if y is None and when > now_ist + dt.timedelta(days=1):
+            when = dt.datetime(year - 1, mo, d, hh, mi)
+    except ValueError:
+        return ("err", "That date or time does not exist. Example:  replay 5 dec 22:30 buy")
+    ts = calendar.timegm(when.timetuple()) - 19800
+    return ("replay", ts, side, "%s %s" % (when.strftime("%d %b %Y %H:%M"), ("BUY" if side == 1 else "SELL") if side else "?"))
+
+
 def parse(text):
     """One typed line -> ('cmd', name) | ('set', {key: value}, 'readable') | ('err', message) | None."""
     t = (text or "").strip().lower().lstrip("/")
     if not t:
         return None
+    mr = re.match(r"^(replay|catchup|catch up|catch-up|catch)\b(.*)$", t)
+    if mr:
+        return parse_replay(mr.group(2))
     w = norm(t)
     words = {"start": "start", "begin": "start", "run": "start", "stop": "stop", "pause": "stop", "exit": "exit", "close": "exit", "squareoff": "exit",
              "status": "status", "state": "status", "settings": "settings", "setting": "settings", "config": "settings", "trades": "trades", "history": "trades",
@@ -1316,6 +1386,95 @@ def send_events(st, ev, data, k):
             H.card(pend_text(d), render(bars, tsi, sg, e1, e2, k, [(d["entry"], "re-entry level", "#ffa726")], "BTCUSD %s · waiting" % tf, k))
         elif name == "pend_cancel":
             H.send("🚫 The waiting re-entry order at %s was cancelled." % n1(d["entry"]))
+
+
+def load_data_since(cfg, ts):
+    """Candles from before moment ts (epoch) until now, with the usual warm-up for the indicators."""
+    warm = max(500, 4 * cfg["ema1"] + 100) * max(1, cfg["tf"] // 15)
+    n15 = int((time.time() - ts) / B15) + warm
+    c15 = fetch_15m_long(min(n15, 12000))
+    return T.aggregate(c15, cfg["tf"]), c15
+
+
+def do_replay(st, p):
+    """Catch up an older trade: take the signal candle you name, build the trade from it and walk forward with the normal rules. Paper only."""
+    cfg = st["cfg"]
+    _, ts, side, label = p
+    if st["mode"] == "real":
+        return ["⛔ A catch-up is paper only. Type paper first. (While a catch-up trade is open, real is refused.)"]
+    if not cfg["running"]:
+        return ["⛔ Type start first, then send the replay line again."]
+    if side is None:
+        return ["⚠️ Add buy or sell. Example:  replay 5 dec 22:30 buy"]
+    rp = st.get("replay")
+    if st["pos"] or st["pend"] or st.get("ghost") or (rp and rp.get("active")):
+        return ["⛔ A trade or a waiting order is already open. Type exit first, then the replay line."]
+    try:
+        bars, c15 = load_data_since(cfg, ts)
+        tsi, sg, e1, e2 = indicators(bars, cfg)
+    except Exception as e:
+        return ["❌ Could not read the candles: %s. Send the line again in a minute." % str(e)[:150]]
+    k0 = next((k for k, b in enumerate(bars) if b["t"] <= ts < b["end"]), None)
+    if k0 is None or k0 < 2:
+        return ["⚠️ No finished %s candle contains %s (candles %s to %s). Check the date and time." % (
+            tf_word(cfg["tf"]), T.ist(ts, "%d %b %Y %H:%M"), T.ist(bars[0]["t"], "%d %b %H:%M"), T.ist(bars[-1]["t"], "%d %b %H:%M"))]
+    sb = bars[k0]
+    notes = []
+    if sb["t"] != ts:
+        notes.append("ℹ️ The %s candle that contains %s opens at %s. That candle is used as the signal candle." % (
+            tf_word(cfg["tf"]), T.ist(ts, "%H:%M"), T.ist(sb["t"], "%d %b %H:%M")))
+    nat_buy = tsi[k0] is not None and tsi[k0 - 1] is not None and tsi[k0 - 1] <= sg[k0 - 1] and tsi[k0] > sg[k0]
+    nat_sell = tsi[k0] is not None and tsi[k0 - 1] is not None and tsi[k0 - 1] >= sg[k0 - 1] and tsi[k0] < sg[k0]
+    if (side == 1 and not nat_buy) or (side == -1 and not nat_sell):
+        notes.append("⚠️ The bot's own TSI (%s) does not show a %s crossover on that candle%s. Your instruction is followed anyway. "
+                     "If TradingView shows it, check the TSI settings 1 to 3." % (
+                         "%d/%d/%d" % (cfg["tsi_long"], cfg["tsi_short"], cfg["tsi_sig"]), "BUY" if side == 1 else "SELL",
+                         " (TSI %.2f, signal %.2f)" % (tsi[k0], sg[k0]) if tsi[k0] is not None else ""))
+    saved = json.loads(json.dumps({k: st[k] for k in ("pos", "pend", "cur", "ext_exit", "replay")}))
+    st["replay"] = {"t": sb["t"], "side": side, "active": True}
+    opener = lambda kk: open_price(bars, kk)
+    lines = []
+    for k in range(k0, len(bars)):
+        ev, _x = step(st, bars, tsi, sg, e1, k, opener)
+        if k == k0 and st["pos"] is None:
+            st.update(saved)
+            down = e1[k0] is not None and sb["c"] < e1[k0]
+            why = ("Buy in DOWNTREND is switched off (setting 24)." if side == 1 and down and not cfg["bd_allow"] else
+                   "Sell in UPTREND is switched off (setting 32)." if side == -1 and not down and e1[k0] is not None and not cfg["su_allow"] else
+                   "The settings do not allow this trade.")
+            return notes + ["⚠️ No trade was built from that candle. %s" % why]
+        for name, d in ev:
+            if name == "entry":
+                lines.append("%s ENTRY %s · %s · entry %s · stop %s · target %s" % (
+                    "🟢" if d["side"] == 1 else "🔴", d["label"], T.ist(d["t"], "%d %b %H:%M"), n1(d["entry"]),
+                    n1(d["sl"]) if d["sl"] is not None else "none", n1(d["tp"]) if d["tp"] is not None else "none"))
+            elif name == "exit":
+                d["replay"] = True
+                book(st, d)
+                lines.append("%s %s · %s · %s → %s · %s pts" % (
+                    "✅" if d["usd"] > 0 else "❌", {"SL": "STOP LOSS", "TP": "TARGET"}.get(d["why"], d["why"].upper()), T.ist(d["t_out"], "%d %b %H:%M"),
+                    n1(d["entry"]), n1(d["exit"]), pts_txt(d["pts"])))
+            elif name == "pend":
+                lines.append("⏳ waiting order (same direction) at %s" % n1(d["entry"]))
+            elif name == "pend_cancel":
+                lines.append("🚫 waiting order cancelled")
+    st["last_end"] = bars[-1]["end"]
+    head = ["🔁 CATCH-UP · %s signal candle %s–%s" % ("BUY" if side == 1 else "SELL", T.ist(sb["t"], "%d %b %H:%M"), T.ist(sb["end"], "%H:%M")), LINE]
+    if len(lines) > 14:
+        lines = lines[:2] + ["… %d more steps …" % (len(lines) - 8)] + lines[-6:]
+    now_l = []
+    pos = st["pos"]
+    if pos:
+        move = (bars[-1]["c"] - pos["entry"]) * pos["side"]
+        now_l.append("NOW: trade OPEN since %s · from %s · stop %s · target %s · last close %s (%s pts)" % (
+            T.ist(pos["t"], "%d %b %H:%M"), n1(pos["entry"]), n1(pos["sl"]) if pos["sl"] is not None else "none",
+            n1(pos["tp"]) if pos["tp"] is not None else "none", n1(bars[-1]["c"]), pts_txt(move)))
+        now_l.append("It is followed from now on. New signals are ignored until it ends. The unfinished candle is judged at its close.")
+    elif st["pend"]:
+        now_l.append("NOW: the trade ended. A same-direction re-entry order waits at %s." % n1(st["pend"]["entry"]))
+    else:
+        now_l.append("NOW: that cycle is already finished. New signals are taken again from the next crossover.")
+    return notes + ["\n".join(head + lines + ["", ] + now_l)]
 
 
 def advance(st, data, api=None):
@@ -1444,6 +1603,10 @@ def apply_commands(st, texts, api, data_fn):
             continue
         if p[0] == "err":
             notes.append("⚠️ " + p[1])
+            continue
+        if p[0] == "replay":
+            notes.extend(do_replay(st, p))
+            want_status = True
             continue
         if p[0] == "set":
             old = cfg["tf"]
