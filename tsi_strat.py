@@ -221,6 +221,7 @@ def load_state():
     st.setdefault("totals", fresh_totals())
     st.setdefault("history", [])
     st.setdefault("problem_at", 0)
+    st.setdefault("problem_n", 0)
     st.setdefault("alerted", "")
     return st
 
@@ -247,17 +248,34 @@ def log_row(row):
 
 
 # ============================ market data, TSI, EMA ============================
+def delta_get(path, params=None, timeout=25):
+    """Public Delta data (no account). Delta sometimes refuses a GitHub server for a moment (403 / 429 / 5xx): try again, then once through the
+    fixed-IP proxy (if DELTA_PROXY is set), then once more directly. Returns the JSON."""
+    plan = [None, None, "proxy", None] if T.PROXY_URL else [None, None, None]
+    last = None
+    for i, how in enumerate(plan):
+        try:
+            px = {"http": T.PROXY_URL, "https": T.PROXY_URL} if how == "proxy" else None
+            r = requests.get(T.DATA_BASE + path, params=params, headers={"User-Agent": T.UA}, timeout=timeout, proxies=px)
+            if r.status_code in (403, 429) or r.status_code >= 500:
+                raise RuntimeError("Delta answered %d %s for %s%s" % (r.status_code, r.reason, path, " (via proxy)" if how == "proxy" else ""))
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            last = e
+            print("delta_get try %d failed: %s" % (i + 1, str(e)[:120]), flush=True)
+            if i < len(plan) - 1:
+                time.sleep(min(2 * (i + 1), 5))
+    raise RuntimeError(str(last)[:160])
+
+
 def fetch_15m_long(n):
     now = int(time.time())
     out = {}
     end, left = now, n
     while left > 0:
         k = min(left, 1500)
-        r = requests.get(T.DATA_BASE + "/v2/history/candles",
-                         params={"symbol": T.SYMBOL, "resolution": "15m", "start": str(end - k * B15), "end": str(end)},
-                         headers={"User-Agent": T.UA}, timeout=25)
-        r.raise_for_status()
-        j = r.json()
+        j = delta_get("/v2/history/candles", {"symbol": T.SYMBOL, "resolution": "15m", "start": str(end - k * B15), "end": str(end)})
         rows = j.get("result", []) if isinstance(j, dict) else j
         if not rows:
             break
@@ -380,18 +398,14 @@ def open_price(bars, k):
         return bars[k + 1]["o"], True
     end = bars[k]["end"]
     try:
-        r = requests.get(T.DATA_BASE + "/v2/history/candles",
-                         params={"symbol": T.SYMBOL, "resolution": "1m", "start": str(end), "end": str(end + 240)},
-                         headers={"User-Agent": T.UA}, timeout=15)
-        rows = r.json().get("result", [])
+        rows = delta_get("/v2/history/candles", {"symbol": T.SYMBOL, "resolution": "1m", "start": str(end), "end": str(end + 240)}, 15).get("result", [])
         rows = sorted([x for x in rows if int(x["time"]) >= end], key=lambda x: int(x["time"]))
         if rows:
             return float(rows[0]["open"]), True
     except Exception as e:
         print("open price (1m) failed:", str(e)[:100], flush=True)
     try:
-        r = requests.get(T.DATA_BASE + "/v2/tickers/%s" % T.SYMBOL, headers={"User-Agent": T.UA}, timeout=15)
-        res = r.json().get("result", {})
+        res = delta_get("/v2/tickers/%s" % T.SYMBOL, None, 15).get("result", {})
         return float(res.get("mark_price") or res.get("close")), False
     except Exception as e:
         print("open price (ticker) failed:", str(e)[:100], flush=True)
@@ -897,10 +911,7 @@ def fetch_1m(start, end):
     a = int(start)
     while a < end:
         z = min(end, a + 1400 * 60)
-        r = requests.get(T.DATA_BASE + "/v2/history/candles", params={"symbol": T.SYMBOL, "resolution": "1m", "start": str(a), "end": str(z)},
-                         headers={"User-Agent": T.UA}, timeout=20)
-        r.raise_for_status()
-        j = r.json()
+        j = delta_get("/v2/history/candles", {"symbol": T.SYMBOL, "resolution": "1m", "start": str(a), "end": str(z)}, 20)
         for x in (j.get("result", []) if isinstance(j, dict) else j):
             t = int(x["time"])
             if t + 60 <= now:
@@ -1589,12 +1600,14 @@ def run(items, api=None):
             touch_alerts(st, c15)
         if want_status:
             status_card(st, (bars, tsi, sg, e1, e2))
+        st["problem_n"] = 0
     except T.Halt as e:
         cfg["running"] = False
         H.send("🛑 SYSTEM 3 HALTED: %s\nCheck Delta, then type start." % str(e)[:250])
     except Exception as e:
         print("problem:", str(e)[:200], flush=True)
-        if time.time() - st["problem_at"] > 1800:
+        st["problem_n"] += 1                                   # a single failed run is normal (Delta sometimes refuses one request): tell only if it keeps failing
+        if st["problem_n"] >= 3 and time.time() - st["problem_at"] > 1800:
             st["problem_at"] = time.time()
-            H.send("⚠️ PROBLEM system 3: %s. It will try again on the next run." % str(e)[:150])
+            H.send("⚠️ PROBLEM system 3 (%d runs in a row): %s. It will try again on the next run." % (st["problem_n"], str(e)[:150]))
     save_state(st)
